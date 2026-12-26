@@ -5,10 +5,10 @@ import type { Entity, Episode, MatBelief, PlaceMem } from '../types.ts';
 /* Capacity limits are cognitive in the model and computational in fact; both are listed in docs/LIMITS.md. */
 export const RECENT_MAX = 16, LONG_MAX = 40, STORY_MAX = 24, PLACE_MAX = 28, BELIEF_MAX = 48;
 
-export function remember(e: Entity, tick: number, act: number, concept: number, other: number, cell: number, value: number, expected: number): void {
+export function remember(e: Entity, tick: number, act: number, concept: number, other: number, cell: number, value: number, expected: number, by: number): void {
   e.recent.push({
     tick, act, concept, other, cell, value: clamp(value, -1, 1),
-    surprise: Math.min(2, Math.abs(value - expected)), strength: 1, hops: 0, subject: e.id, distortions: 0,
+    surprise: Math.min(2, Math.abs(value - expected)), strength: 1, hops: 0, subject: e.id, by, distortions: 0,
   });
   if (e.recent.length > RECENT_MAX) e.recent.shift();
 }
@@ -20,7 +20,7 @@ export function consolidate(e: Entity, rng: Rng): void {
     const salience = Math.abs(ep.value) * 0.7 + ep.surprise * 0.6;
     if (!rng.chance(Math.min(0.95, salience * keep))) continue;
     // A similar trace is reinforced and blended rather than duplicated: many events become one gist.
-    const same = e.long.find(l => l.act === ep.act && l.concept === ep.concept && l.other === ep.other && l.hops === 0);
+    const same = e.long.find(l => l.act === ep.act && l.concept === ep.concept && l.other === ep.other && l.by === ep.by && l.hops === 0);
     if (same) {
       same.value += (ep.value - same.value) * 0.3; same.strength = Math.min(3, same.strength + 0.4);
       same.tick = ep.tick; same.cell = ep.cell; same.surprise = Math.max(same.surprise * 0.9, ep.surprise);
@@ -62,8 +62,8 @@ export function distort(ep: Episode, by: Entity, rng: Rng, size: number): void {
       const x = clamp((ep.cell % size) + rng.int(7) - 3, 0, size - 1), y = clamp(Math.floor(ep.cell / size) + rng.int(7) - 3, 0, size - 1);
       ep.cell = y * size + x; break;
     }
-    case 2: { const k = [...by.rel.keys()]; if (k.length && ep.other >= 0) ep.other = k[rng.int(k.length)]; break; }
-    default: { const k = [...by.rel.keys()]; if (k.length && ep.hops > 0) ep.subject = k[rng.int(k.length)]; }
+    case 2: { const k = [...by.rel.keys()]; if (k.length && ep.other >= 0) { const was = ep.other; ep.other = k[rng.int(k.length)]; if (ep.by === was && was !== ep.subject) ep.by = ep.other; } break; }
+    default: { const k = [...by.rel.keys()]; if (k.length && ep.hops > 0) { const own = ep.by === ep.subject; ep.subject = k[rng.int(k.length)]; if (own) ep.by = ep.subject; } }
   }
 }
 

@@ -126,7 +126,7 @@ export class Individual {
     }) });
     this.parentA = idSlot(ctx); this.parentB = idSlot(ctx);
     this.kids = new MoreList({ first: 24, noun: 'child', empty: 'No children.', key: (k) => k, create: (k) => ({ el: h('li', {}, idLink(ctx, k)) }) }, 'ids');
-    life.body.append(this.lifeFacts, sub('Descent'), h('p', { class: 'line' }, 'Born to ', this.parentA.el, ' and ', this.parentB.el), this.kids.el, sub('Goals so far'), this.goals.el);
+    life.body.append(this.lifeFacts, sub('Descent'), h('p', { class: 'line' }, 'Born to ', this.parentA.el, ' and ', this.parentB.el), sub('Children'), this.kids.el, sub('Goals so far'), this.goals.el);
 
     const secs = [now, choice, state, memory, rel, know, cares, life];
     for (const x of secs) this.counts[x.id] = x.count;
@@ -161,7 +161,7 @@ export class Individual {
     if (this.born.dataset.k !== wanted) {
       this.born.dataset.k = wanted;
       const said = h('span'); rich(this.ctx, said, base);
-      this.born.replaceChildren(said, ...(comm ? [' Moves with ', h('button', { class: 'link', on: { click: () => this.ctx.select({ kind: 'community', id: comm.id }, true) } }, `community ${comm.id}`), '.'] : d.alive ? [' Belongs to no measured community.'] : []));
+      this.born.replaceChildren(said, ...(comm ? [' Moves with ', h('span', { class: 'keep' }, h('button', { class: 'link', on: { click: () => this.ctx.select({ kind: 'community', id: comm.id }, true) } }, `community ${comm.id}`), '.')] : d.alive ? [' Belongs to no measured community.'] : []));
     }
     this.el.classList.toggle('dead', !d.alive);
     for (const x of this.mind) show(x, d.alive);

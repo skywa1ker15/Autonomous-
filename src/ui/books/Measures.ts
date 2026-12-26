@@ -1,7 +1,7 @@
 import type { PatternView } from '../../host/protocol.ts';
 import { LineChart, SERIES } from '../charts.ts';
 import { attr, clear, css, h, list, show, text } from '../dom.ts';
-import { auto, capital, count, int, num, when, When } from '../format.ts';
+import { auto, capital, count, int, num, span, when, When } from '../format.ts';
 import { rich } from '../parts.ts';
 import { STAT_DEFS, TOGETHER, type StatDef } from '../stats.ts';
 import type { Ctx } from '../state.ts';
@@ -26,7 +26,7 @@ export class Measures {
     } } }, n);
     this.tabs = { charts: tab('charts', 'Charts'), table: tab('table', 'Table'), patterns: tab('patterns', 'What has been observed') };
     this.tableEl.append(h('table', {}, h('thead', {}, h('tr', {}, ...['Measure', 'Latest', 'Lowest', 'Highest', 'Mean'].map((x) => h('th', { attrs: { scope: 'col' } }, x)))), this.tbody),
-      h('button', { class: 'btn', on: { click: () => this.csv() } }, 'Save every sample as CSV'));
+      h('button', { class: 'btn', on: { click: () => this.csv() } }, 'Save these samples as CSV'));
     this.patEl.append(h('p', { class: 'note' }, 'Structures nobody designed, looked for by measurement alone. A name here means only that the numbers beside it crossed a stated threshold.'),
       h('h3', {}, 'Observed'), this.seen, this.seenNone, h('h3', {}, 'Not observed'), this.unseen);
     this.el = h('div', { class: 'book measures' }, h('div', { class: 'tabs', role: 'tablist', attrs: { 'aria-label': 'Measures' } }, ...Object.values(this.tabs)), this.note, this.chartsEl, this.tableEl, this.patEl);
@@ -73,7 +73,8 @@ export class Measures {
   render(): void {
     const { state } = this.ctx, c = state.config, [a, b] = state.window();
     this.build();
-    text(this.note, state.stats.length ? `${When(a, c)} to ${when(b, c)}, ${count(state.stats.lower(b + 1) - state.stats.lower(a), 'sample')}. Drag across the history band to look closer.` : 'No samples yet.');
+    const coarse = state.stats.coarsest();
+    text(this.note, state.stats.length ? `${When(a, c)} to ${when(b, c)}, ${count(state.stats.lower(b + 1) - state.stats.lower(a), 'sample')}.${coarse ? ` Older ones are averages over up to ${span(coarse, c)}, so brief extremes are flattened there.` : ''}${matchMedia('(pointer: coarse)').matches ? '' : ' Drag across the history band to look closer.'}` : 'No samples yet.');
     if (this.tab === 'charts') this.draw(); else if (this.tab === 'table') this.table(); else this.patterns(state.culture?.patterns ?? []);
   }
   /** Cheap enough to run on every cursor move: only charts in view. */
@@ -90,7 +91,8 @@ export class Measures {
         const { stats } = this.ctx.state, [a, b] = this.ctx.state.window(), i0 = stats.lower(a), i1 = stats.lower(b + 1);
         const col = stats.col(d.key) ?? [];
         let lo = Infinity, hi = -Infinity, sum = 0, n = 0;
-        for (let i = i0; i < i1; i++) { const v = col[i]; if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); sum += v; n++; } }
+        // Old samples stand for longer stretches than recent ones, so the mean weighs each by the time it covers.
+        for (let i = i0; i < i1; i++) { const v = col[i], w = stats.covers(i) || 1; if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); sum += v * w; n += w; } }
         (n ? [col[i1 - 1], lo, hi, sum / n] : [NaN, NaN, NaN, NaN]).forEach((v, i) => text(cells[i], auto(v)));
       } };
     });

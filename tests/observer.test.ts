@@ -28,11 +28,11 @@ function entity(id: number, cell: number, rng: Rng): Entity {
     strain: -1, strainLoad: 0, immuneTo: [], gestating: null, inv: [{ mat: 0, qty: 1 + (id % 3) }], goal: null, goalLog: [], goalValue: new Float32Array(GOAL_COUNT),
     percept: { tick: 0, concepts: [], others: [] }, recent: [], long: [], stories: [], places: [], rel: new Map(), mats: new Map(), recipes: [], practices: [],
     lexC: new Int32Array(96), lexF: new Uint16Array(96), lexW: new Float32Array(96), lexN: 0, heard: null, enacting: null,
-    act: ACT.REST, actMat: -1, actOther: -1, actCell: cell, busyUntil: 0, walking: 0, heeding: -1, harm: { cause: 0, by: -1 }, shown: 0, trace: [],
+    act: ACT.REST, actMat: -1, actOther: -1, actCell: cell, busyUntil: 0, walking: 0, heeding: -1, harm: { cause: 0, by: -1 }, shown: 0, shownAct: 0, shownMat: -1, shownRecipe: null, shownPractice: -1, using: null, mass: 6, trace: [],
     lastPhi: new Float32Array(1), lastAct: -1, lastQ: 0, lastStanding: 0, pendingReward: 0, decisions: [], tally: new Float32Array(ACT_COUNT), skill: new Float32Array(ACT_COUNT),
   };
 }
-const bond = (valence: number, familiarity: number): Relation => ({ valence, familiarity, trust: 0.5, balance: 0, met: 0, last: 0, heeded: 0, harmed: 0 });
+const bond = (valence: number, familiarity: number): Relation => ({ valence, familiarity, trust: 0.5, balance: 0, met: 0, last: 0, heeded: 0, harmed: 0, seen: -1 });
 const material = (id: number, props: Record<number, number>): Material => {
   const p = new Float32Array(PROP_COUNT);
   for (const [k, v] of Object.entries(props)) p[Number(k)] = v;
@@ -147,6 +147,195 @@ describe('detectors', () => {
   });
 });
 
+/** Runs `each` for every tick before the observer looks. */
+const live = (s: Fake, o: Observer, ticks: number, each: (t: number) => void): void => { for (let k = 0; k < ticks; k++) { each(s.tick); s.tick++; o.afterStep(); } };
+const pattern = (o: Observer, key: string): { present: boolean; evidence: string } => o.culture().patterns.find(p => p.key === key)!;
+const texts = (o: Observer | Chronicle): string[] => (o instanceof Chronicle ? o.page(Infinity, 1e6) : o.chronicle(Infinity, 1e6)).entries.map(e => e.text);
+
+describe('planted positives and their controls', () => {
+  it('influence: a few are followed more than hearing them explains', () => {
+    const run = (followed: number): Observer => {
+      const s = fake(4), o = new Observer(s as ISim), rng = new Rng(4, 5);
+      live(s, o, 2600, t => {
+        for (const e of s.entities) e.cell = cellAt(20 + rng.int(4), 20 + rng.int(4));
+        for (let i = 0; i < 3; i++) { const a = s.entities[rng.int(32)]; o.onEvent(ev(EV.SIGNAL, t, a.id, -1, a.cell, { m: TOPICS[0], n: 3, q: 31 })); }
+        const by = s.entities[3 + rng.int(29)], whom = rng.chance(followed) ? 1 + rng.int(3) : 1 + rng.int(32);
+        if (whom !== by.id) o.onEvent(ev(EV.HEED, t, by.id, whom, by.cell, { m: TOPICS[0], n: 1 }));
+      });
+      return o;
+    };
+    expect(pattern(run(0.7), 'influence')).toMatchObject({ present: true });
+    expect(pattern(run(0), 'influence')).toMatchObject({ present: false });
+  });
+  it('possession: counted from what was decided, although a taken heap leaves nothing to see', () => {
+    const run = (own: number, others: number): Observer => {
+      const s = fake(6), o = new Observer(s as ISim), rng = new Rng(6, 5), w = s.world.piles;
+      s.entities.forEach((e, i) => { e.cell = cellAt(4 + (i % 8) * 4, 4 + (i >> 3) * 4); e.mats.set(0, { mat: 0, value: 0.5, eat: 0, eaten: 0, n: 1, swapped: 0 }); });
+      live(s, o, 2600, t => {
+        for (const e of s.entities) {
+          const p = w.get(e.cell), took = !!p && rng.chance(p.depositor === e.id ? own : others);
+          e.act = took ? ACT.TAKE : ACT.REST;
+          e.decisions = [{ tick: t, chosen: 0, options: [], goal: -1, goalRef: -1, explored: false, reward: 0 }];
+          if (took) w.delete(e.cell); else if (!p && rng.chance(0.1)) w.set(e.cell, { cell: e.cell, stacks: [{ mat: 0, qty: 1 }], depositor: rng.chance(0.5) ? e.id : 1 + (e.id % 32), tick: t });
+        }
+      });
+      return o;
+    };
+    const yes = pattern(run(0.3, 0.05), 'possession');
+    expect(yes.present).toBe(true);
+    const [, a, b] = /in ([\d.]+)% of .* and ([\d.]+)% of/.exec(yes.evidence)!.map(Number);
+    expect(a).toBeGreaterThan(25); expect(a).toBeLessThan(35); expect(b).toBeGreaterThan(3); expect(b).toBeLessThan(7);
+    expect(pattern(run(0.15, 0.15), 'possession').present).toBe(false);
+  });
+  it('territory: four neighbours on parallel strips, not on the same one', () => {
+    const run = (apart: number): Observer => {
+      const s = fake(8), rng = new Rng(8, 5), group = (id: number): number => (id - 1) >> 3;
+      for (const x of s.entities) for (const y of s.entities) if (x !== y) x.rel.set(y.id, group(x.id) === group(y.id) ? bond(0.6, 0.8) : bond(-0.3, 0.1));
+      const o = new Observer(s as ISim);
+      live(s, o, 2600, () => { for (const e of s.entities) e.cell = cellAt(16 + apart * group(e.id) + rng.int(4), rng.int(48)); });
+      return o;
+    };
+    const strips = pattern(run(4), 'territory');
+    expect(strips.present, strips.evidence).toBe(true);
+    expect(pattern(run(0), 'territory')).toMatchObject({ present: false });
+  });
+  it('boom and lineage: births, all in one line or in every line', () => {
+    const run = (one: boolean): Observer => {
+      const s = fake(10), o = new Observer(s as ISim), rng = new Rng(10, 5);
+      live(s, o, 3600, t => {
+        if (t % 30) return;
+        if (s.entities.length > 90) {
+          const e = s.entities.splice(rng.int(8), 1)[0]; s.byId.delete(e.id);
+          o.onEvent(ev(EV.DEATH, t, e.id, -1, e.cell, { m: CAUSE.AGE, q: 6000 }));
+        }
+        const pool = one ? s.entities.filter(e => e.id === 1 || e.id > 32) : s.entities.slice(-32), m = pool.length ? pool[rng.int(pool.length)] : s.entities[0];
+        const c = { ...entity(s.nextId, m.cell, rng), born: t, generation: m.generation + 1, parents: [m.id, m.id === 2 ? 3 : 2] as [number, number] };
+        s.nextId++; m.children.push(c.id); s.entities.push(c); s.byId.set(c.id, c);
+        o.onEvent(ev(EV.BIRTH, t, c.id, m.id, m.cell, { m: c.parents[1], n: c.generation }));
+      });
+      return o;
+    };
+    const o = run(true), said = texts(o).join('\n');
+    expect(said).toContain('Measured from now on: population grew faster'); expect(said).not.toContain('population fell faster');
+    expect(pattern(o, 'lineage')).toMatchObject({ present: true }); expect(pattern(o, 'lineage').evidence).toContain('#1 ');
+    expect(pattern(run(false), 'lineage').present).toBe(false);
+  });
+  it('cumulative: a technique changed by successive originators, not one merely handed on', () => {
+    const run = (changed: boolean): Observer => {
+      const s = fake(12);
+      s.entities.forEach((e, i) => { e.generation = i % 4; });
+      const o = new Observer(s as ISim);
+      live(s, o, 1400, t => {
+        if (t % 10 || t >= 120) return;
+        const g = Math.min(3, Math.floor(t / 10)), x = s.entities[t < 40 ? g : 4 * (t / 10) + 3], id = changed ? g + 1 : 1, steps = [ACT.GATHER, ACT.PUT, ACT.TAKE, ACT.REST, ACT.AFFIX].slice(0, changed ? g + 2 : 2).map(act => ({ act, mat: 0 }));
+        if (!x) return;
+        x.practices.push({ id, parent: changed ? g : -1, steps, value: 0.1, uses: 1, from: t ? 1 : -1, tick: t });
+        if (changed && g === 0) x.practices[0].parent = -1;
+        o.onEvent(ev(t ? EV.PRACTICE_COPIED : EV.PRACTICE_NEW, t, x.id, t ? 1 : -1, x.cell, { n: id, m: x.practices[0].parent }));
+      });
+      return o;
+    };
+    expect(pattern(run(true), 'cumulative')).toMatchObject({ present: true });
+    expect(pattern(run(false), 'cumulative')).toMatchObject({ present: false });
+  });
+  it('reciprocity is not read into gifts made at random within company that comes and goes', () => {
+    let judged = 0;
+    for (const seed of [1, 2, 3, 4]) {
+      const s = fake(seed), o = new Observer(s as ISim), rng = new Rng(seed, 21);
+      live(s, o, 2600, t => {
+        // Groups of four re-form four times a year; whoever gives, gives to any of the three at hand.
+        if (t % 300 === 0) { const c = Array.from({ length: 32 }, (_, i) => cellAt(4 + (i % 8) * 5, 4)); for (const e of s.entities) e.cell = c.splice(rng.int(c.length), 1)[0]; }
+        if (t % 2) return;
+        const a = s.entities[rng.int(32)], near = s.entities.filter(x => x !== a && x.cell === a.cell);
+        if (near.length) o.onEvent(ev(EV.GIVE, t, a.id, near[rng.int(near.length)].id, a.cell, { m: 0, q: 1 }));
+      });
+      expect(texts(o).filter(x => x.includes('those who gave before'))).toEqual([]);
+      if (/expected/.test(pattern(o, 'reciprocity').evidence)) judged++;
+    }
+    expect(judged).toBeGreaterThan(0);
+  });
+  it('cultivation is not read into going back to where matter is habitually laid down', () => {
+    const run = (sownOnly: boolean): Observer => {
+      const s = fake(14), o = new Observer(s as ISim), rng = new Rng(14, 5), home = s.entities.map((_, i) => cellAt(3 + (i % 8) * 5, 3 + (i >> 3) * 5));
+      Object.assign(s.world.materials[0], { origin: 'flora' });
+      live(s, o, 3000, t => {
+        s.entities.forEach((e, i) => {
+          const sown = i % 4 === 0, tied = sown || !sownOnly;
+          if (sown && t === 0) o.onEvent(ev(EV.SOW, t, e.id, -1, home[i], { m: 0, q: 1 }));
+          if (!sown && t < 60) o.onEvent(ev(EV.PUT, t, e.id, -1, home[i], { m: 0, q: 1 }));
+          e.act = ACT.GATHER; e.cell = tied && rng.chance(0.4) ? home[i] : home[i] + SIZE * (rng.int(3) - 1) + rng.int(3) - 1;
+        });
+      });
+      return o;
+    };
+    expect(pattern(run(true), 'cultivation')).toMatchObject({ present: true });
+    expect(pattern(run(false), 'cultivation')).toMatchObject({ present: false });
+  });
+});
+
+describe('statements hold for the whole population', () => {
+  it('a record for children counts fathers, and one for age yields to the living', () => {
+    const s = fake(1), o = new Observer(s as ISim), father = s.byId.get(1)!;
+    const born = (id: number, mother: number): void => {
+      for (const p of [mother, 1]) s.byId.get(p)!.children.push(id);
+      const c = { ...entity(id, 5, new Rng(id)), born: s.tick, generation: 1, parents: [mother, 1] as [number, number] };
+      s.entities.push(c); s.byId.set(id, c); o.onEvent(ev(EV.BIRTH, s.tick, id, mother, 5, { m: 1, n: 1 }));
+    };
+    // Father of six by different mothers before any mother has two.
+    for (let i = 0; i < 6; i++) born(100 + i, 2 + i);
+    born(110, 2); born(111, 2);
+    expect(father.children.length).toBe(8);
+    const said = texts(o).filter(t => t.includes('children'));
+    expect(said.length).toBeGreaterThan(0); expect(said.every(t => t.startsWith('#1 '))).toBe(true);
+    const die = (id: number, q: number): void => { const e = s.byId.get(id)!; e.health = 0; s.byId.delete(id); o.onEvent(ev(EV.DEATH, s.tick, id, -1, 5, { m: CAUSE.AGE, q })); s.entities.splice(s.entities.indexOf(e), 1); };
+    s.byId.get(9)!.born = -9000; s.byId.get(8)!.born = -2000; s.byId.get(7)!.born = -4000;
+    die(8, 2000); die(7, 4000);
+    expect(texts(o).some(t => /greatest age/.test(t))).toBe(false);
+  });
+  it('the share of the largest community is a share of the living', () => {
+    const s = planted(5), o = new Observer(s as ISim);
+    drive(s, o, 720, true, 5);
+    const k = 1 + o.statKeys.indexOf('largestCommunity');
+    expect(o.statRows(-1).at(-1)![k]).toBeCloseTo(0.5);
+    for (let id = 1; id <= 12; id++) s.byId.delete(id);
+    s.entities.splice(0, 12);
+    for (let id = 17; id <= 28; id++) s.byId.delete(id);
+    s.entities.splice(4, 12);
+    live(s, o, 60, () => {});
+    expect(o.graph().communities[0].size).toBe(16);
+    expect(o.statRows(-1).at(-1)![k]).toBeCloseTo(0.5);
+  });
+  it('wildfires are written down among fires lit by hand, and only the one who lit it is named', () => {
+    const s = fake(1), c = new Chronicle(s as ISim, new Describe(s as ISim)), e = s.entities[0];
+    for (let t = 0; t < 600; t += 20) {
+      e.act = ACT.IGNITE; e.decisions = [{ tick: t, chosen: 0, options: [], goal: -1, goalRef: -1, explored: false, reward: 0 }];
+      c.onEvent(ev(EV.FIRE, t, -1, -1, e.cell, { q: 2 }));
+    }
+    c.onEvent(ev(EV.FIRE, 590, -1, -1, 7, { q: 2 }));
+    c.onEvent(ev(EV.FIRE, 700, -1, -1, e.cell, { q: 2 }));
+    const wild = texts(c).filter(t => !t.includes('lit by'));
+    expect(wild).toHaveLength(2);
+  });
+  it('the climate is written down when it has moved, and one tale told to many is one entry', () => {
+    const s = fake(1), c = new Chronicle(s as ISim, new Describe(s as ISim));
+    [1.2, 0.28, 1.15, 0.3, 1.2, 1.8, 0.35, 0.1, -1.6].forEach((q, i) => c.onEvent(ev(EV.CLIMATE, i * 200, -1, -1, -1, { q })));
+    expect(texts(c)).toEqual(['The long-run temperature has moved from its norm to 1.8 °C above its norm.', 'The long-run temperature has moved from 1.8 °C above its norm to 0.1 °C above its norm.', 'The long-run temperature has moved from 0.1 °C above its norm to 1.6 °C below its norm.']);
+    for (let i = 0; i < 100000; i++) c.onEvent(ev(EV.SIGNAL, 2000, 1, -1, 3, { m: 0, n: 1, q: 4 }));
+    for (const b of [3, 4, 5]) c.onEvent(ev(EV.STORY, 2100, 1, b, 3, { m: 0, q: 1, n: 9 }));
+    c.onEvent(ev(EV.STORY, 2130, 1, 3, 3, { m: 0, q: 1, n: 9 }));
+    c.onEvent(ev(EV.STORY, 2140, 2, 3, 3, { m: 0, q: 2, n: 9 }));
+    expect(texts(c).filter(t => t.includes(' told '))).toHaveLength(2);
+  });
+  it('says what a signal was about only when it was the signal acted on, and a first deed is not used up by nature', () => {
+    const s = fake(1), c = new Chronicle(s as ISim, new Describe(s as ISim)), e = s.byId.get(1)!;
+    e.heard = { from: 3, concept: TOPICS[2], form: 1, cell: 0, good: 1, tick: 0 };
+    c.onEvent(ev(EV.HEED, 0, 1, 2, 5, { m: TOPICS[2], n: 1 }));
+    expect(texts(c)[0]).toBe('First recorded acting on another\u2019s signal or mark. #1 acted on a signal or mark of #2 at (5, 0).');
+    c.onEvent(ev(EV.SOW, 1, -1, -1, 5, { m: 0, q: 0.1 })); c.onEvent(ev(EV.SOW, 2, 4, -1, 5, { m: 0, q: 0.1 }));
+    expect(texts(c).at(-1)).toMatch(/^First recorded sprouting .* a heap #4 had last added to took root/);
+  });
+});
+
 describe('exposure-corrected care', () => {
   /** Eight families of four; gifts go to siblings or to anyone nearby. */
   const run = (toKin: boolean): Observer => {
@@ -233,7 +422,7 @@ describe('observation does not touch', () => {
     const e = s.entities[0];
     e.goal = { kind: GOAL.APPROACH, ref: 2, born: 0, urgency: 0.5, progress: 0, reward: 0, from: -1 };
     e.practices.push({ id: 1, parent: -1, steps: [{ act: ACT.GATHER, mat: 0 }, { act: ACT.PUT, mat: 0 }], value: 0.2, uses: 3, from: -1, tick: 0 });
-    e.long.push({ tick: 1, act: ACT.GIVE, concept: concept(CK.MATERIAL, 0), other: 2, cell: 30, value: 0.5, surprise: 0, strength: 1, hops: 0, subject: 1, distortions: 0 });
+    e.long.push({ tick: 1, act: ACT.GIVE, concept: concept(CK.MATERIAL, 0), other: 2, cell: 30, value: 0.5, surprise: 0, strength: 1, hops: 0, subject: 1, by: 1, distortions: 0 });
     drive(s, o, 700, true, 2);
     const before = bytes(s), rec = o.serialize();
     // drive() itself moves the fixture, so from here on only the observer acts.

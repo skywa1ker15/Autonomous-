@@ -1,4 +1,5 @@
 import { AdditiveBlending, BufferAttribute, BufferGeometry, Camera, HalfFloatType, LinearFilter, Mesh, NoBlending, RGBAFormat, Scene, ShaderMaterial, Vector2, WebGLRenderTarget, type IUniform, type WebGLRenderer } from 'three';
+import { EXPOSURE, TONE } from './glsl.ts';
 
 const VERT = /* glsl */ `out vec2 vUv; void main() { vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
 const HEAD = /* glsl */ `precision highp float; in vec2 vUv; uniform sampler2D uSrc; uniform vec2 uTexel;`;
@@ -28,14 +29,7 @@ void main() {
 }`;
 const FINAL = /* glsl */ `${HEAD}
 uniform sampler2D uBloom; uniform float uBloomGain, uGrain, uSeed, uExposure, uAspect;
-// ACES (Hill's fit of the RRT+ODT), in sRGB primaries
-vec3 aces(vec3 c) {
-  const mat3 I = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
-  const mat3 O = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);
-  vec3 v = I * c;
-  v = (v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.4329510) + 0.238081);
-  return clamp(O * v, 0.0, 1.0);
-}
+${TONE}
 float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
 void main() {
   vec3 c = texture(uSrc, vUv).rgb;
@@ -76,7 +70,7 @@ export class Post {
     const mat = (f: string, u: Record<string, IUniform>): ShaderMaterial => new ShaderMaterial({ vertexShader: VERT, fragmentShader: f, uniforms: { uSrc: { value: null }, uTexel: { value: new Vector2() }, ...u }, depthTest: false, depthWrite: false, blending: NoBlending });
     this.down = mat(DOWN, { uThreshold: { value: 0 } });
     this.up = mat(UP, { uGain: { value: 1 } }); this.up.blending = AdditiveBlending; this.up.transparent = true;
-    this.final = mat(FINAL, { uBloom: { value: this.mips[0].texture }, uBloomGain: { value: 0.32 }, uGrain: { value: 0.011 }, uSeed: { value: 0 }, uExposure: { value: 1.55 }, uAspect: { value: 1 } });
+    this.final = mat(FINAL, { uBloom: { value: this.mips[0].texture }, uBloomGain: { value: 0.32 }, uGrain: { value: 0.011 }, uSeed: { value: 0 }, uExposure: { value: EXPOSURE }, uAspect: { value: 1 } });
     this.quad = new Mesh(tri, this.final);
     this.quad.frustumCulled = false;
     this.scene.add(this.quad);

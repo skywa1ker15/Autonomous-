@@ -7,12 +7,14 @@
  */
 import type { Rng } from '../core/rng.ts';
 import { clamp, clamp01, squash } from '../core/math.ts';
-import { ACT, CK, DRIVE, GOAL, P, PROCESS, concept, conceptKind, conceptRef, type Entity, type IWorld } from '../types.ts';
+import { ACT, CK, DRIVE, GOAL, P, PROCESS, TERRAIN, concept, conceptKind, conceptRef, type Entity, type IWorld, type Stack } from '../types.ts';
 import { C, CAND_N, CO, FEAT_N, G_HEAD, G_HIDDEN, HIDDEN_N, S, STATE_N, likeness } from './genome.ts';
 import { notePlace } from './memory.ts';
 import { growth, massOf, strengthOf, capacity } from './body.ts';
 
 export const OPT_MAX = 40;
+/** least amounts these acts can work with; Sim uses the same constants when carrying them out */
+export const MIN_COMBINE = 0.25, MIN_SWAP = 0.2, MIN_FUEL = 0.25;
 
 export class OptionSet {
   n = 0;
@@ -24,6 +26,8 @@ export class OptionSet {
   cell = new Int32Array(OPT_MAX);
   /** practice id if choosing this starts/continues a practice */ practice = new Int32Array(OPT_MAX);
   /** entity whose signal suggested this */ heeds = new Int32Array(OPT_MAX);
+  /** what that signal was taken to be about */ about = new Int32Array(OPT_MAX);
+  /** bodily need a walk would serve, −1 none */ serves = new Int8Array(OPT_MAX);
   cand = new Float32Array(OPT_MAX * CAND_N);
   q = new Float64Array(OPT_MAX);
   p = new Float64Array(OPT_MAX);
@@ -33,7 +37,7 @@ export class OptionSet {
     if (this.n >= OPT_MAX) return -1;
     const i = this.n++;
     this.act[i] = act; this.cell[i] = cell; this.mat[i] = mat; this.other[i] = other;
-    this.mat2[i] = -1; this.aux[i] = -1; this.practice[i] = -1; this.heeds[i] = -1;
+    this.mat2[i] = -1; this.aux[i] = -1; this.practice[i] = -1; this.heeds[i] = -1; this.about[i] = -1; this.serves[i] = -1;
     this.cand.fill(0, i * CAND_N, (i + 1) * CAND_N);
     return i;
   }
@@ -45,7 +49,7 @@ export interface Scene {
   world: IWorld;
   tick: number;
   byId: Map<number, Entity>;
-  /** fills `out` with ids of living others within radius, nearest cells first, returns count */
+  /** fills `out` with ids of living others within radius, nearest cells first and in no fixed order within a distance; returns count */
   near(cell: number, radius: number, out: Int32Array, except: number): number;
   rng: Rng;
 }
@@ -167,17 +171,18 @@ export function buildOptions(e: Entity, sc: Scene, o: OptionSet): void {
       if (built) o.set(i, C.DEPOSITED, built.maker === e.id ? -1 : 1);
     }
     /* one arbitrary combination, one remembered one */
-    const a = e.inv[rng.int(e.inv.length)].mat;
-    const pool = pile && pile.stacks.length && rng.chance(0.4) ? pile.stacks : e.inv;
-    const b = pool[rng.int(pool.length)].mat;
-    combineOption(e, sc, o, a, b, rng.int(4));
+    const a = pickStack(e.inv, MIN_COMBINE, rng);
+    if (a) {
+      const lying = pile && rng.chance(0.4) ? pickStack(pile.stacks, MIN_COMBINE, rng) : null, b = lying ?? pickStack(e.inv, MIN_COMBINE, rng)!;
+      if (b !== a || a.qty >= 2 * MIN_COMBINE) combineOption(e, sc, o, a.mat, b.mat, rng.int(4));
+    }
     let br = -1, bs = -Infinity;
     for (let r = 0; r < e.recipes.length; r++) {
-      const rc = e.recipes[r]; if (rc.out < 0 || !has(e, rc.a) || !has(e, rc.b)) continue;
+      const rc = e.recipes[r]; if (rc.out < 0 || !has(e, rc.a, rc.a === rc.b ? 2 * MIN_COMBINE : MIN_COMBINE) || !has(e, rc.b, MIN_COMBINE)) continue;
       const s = rc.value + rng.next() * 0.5; if (s > bs) { bs = s; br = r; }
     }
     if (br >= 0) { const r = e.recipes[br]; combineOption(e, sc, o, r.a, r.b, r.process); }
-    for (const st of e.inv) if (w.materials[st.mat].props[P.FUEL] > 0.35) {
+    if (w.terrain[c] >= TERRAIN.LAND) for (const st of e.inv) if (st.qty >= MIN_FUEL && w.materials[st.mat].props[P.FUEL] > 0.35) {
       const i = o.add(ACT.IGNITE, c, st.mat); o.set(i, C.WORTH, worthOf(e, st.mat)); o.set(i, C.RELIEF, o.state[S.COLD]); break;
     }
   }
@@ -204,7 +209,7 @@ export function buildOptions(e: Entity, sc: Scene, o: OptionSet): void {
       o.set(i, C.WORTH, worthOf(e, st.mat)); o.set(i, C.RELIEF, relief(e, w, st.mat)); o.set(i, C.AMOUNT, clamp01(st.qty / 4));
       if (x.inv.length) {
         const wst = x.inv[rng.int(x.inv.length)];
-        if (wst.mat !== st.mat) {
+        if (wst.mat !== st.mat && wst.qty >= MIN_SWAP && st.qty >= MIN_SWAP) {
           const j = o.add(ACT.SWAP, x.cell, st.mat, id);
           if (j >= 0) {
             o.mat2[j] = wst.mat; social(o, j, e, x, sc);
@@ -228,8 +233,10 @@ export function buildOptions(e: Entity, sc: Scene, o: OptionSet): void {
   /* ── practices: sequences this individual has come to treat as one thing ── */
   if (e.enacting) {
     const pr = e.practices.find(p => p.id === e.enacting!.id), st = pr?.steps[e.enacting.step];
-    if (pr && st) tagPractice(o, st.act, st.mat, pr.id, pr.value, rng); else e.enacting = null;
-  } else if (e.practices.length) {
+    if (pr && st) tagPractice(o, st.act, st.mat, pr.id, pr.value, rng);
+  }
+  // A practice whose last step is done is only awaiting its outcome, so another may begin.
+  if (e.practices.length && (!e.enacting || !e.practices.some(p => p.id === e.enacting!.id && e.enacting!.step < p.steps.length))) {
     const pr = e.practices[rng.int(e.practices.length)];
     tagPractice(o, pr.steps[0].act, pr.steps[0].mat, pr.id, pr.value, rng);
   }
@@ -240,7 +247,7 @@ export function buildOptions(e: Entity, sc: Scene, o: OptionSet): void {
     const kind = conceptKind(h.concept), ref = conceptRef(h.concept);
     for (let i = 0; i < o.n; i++) {
       const hit = (kind === CK.ACT && o.act[i] === ref) || (kind === CK.MATERIAL && o.mat[i] === ref) || (kind === CK.ENTITY && o.other[i] === ref) || (o.act[i] === ACT.MOVE && o.cell[i] === h.cell);
-      if (hit) { o.set(i, C.SIGNALLED, weight); o.heeds[i] = h.from; }
+      if (hit) { o.set(i, C.SIGNALLED, weight); o.heeds[i] = h.from; o.about[i] = h.concept; }
     }
   }
   if (e.goal) for (let i = 0; i < o.n; i++) o.set(i, C.GOAL, goalFit(e, o, i) * (0.4 + 0.6 * e.goal.urgency));
@@ -251,7 +258,11 @@ function tagPractice(o: OptionSet, act: number, mat: number, id: number, value: 
   for (let i = 0; i < o.n; i++) if (o.act[i] === act && (mat < 0 || o.mat[i] === mat) && rng.int(++n) === 0) pick = i;
   if (pick >= 0) { o.practice[pick] = id; o.set(pick, C.PRACTICE, 0.3 + value); }
 }
-const has = (e: Entity, mat: number): boolean => { for (const s of e.inv) if (s.mat === mat && s.qty >= 0.25) return true; return false; };
+const has = (e: Entity, mat: number, q: number): boolean => { for (const s of e.inv) if (s.mat === mat && s.qty >= q) return true; return false; };
+/** A random stack of at least q, or null. */
+function pickStack(stacks: Stack[], q: number, rng: Rng): Stack | null {
+  let got: Stack | null = null, n = 0; for (const s of stacks) if (s.qty >= q && rng.int(++n) === 0) got = s; return got;
+}
 
 function combineOption(e: Entity, sc: Scene, o: OptionSet, a: number, b: number, process: number): void {
   if (process === PROCESS.SOAK && !sc.world.fresh[e.cell]) return;
@@ -289,38 +300,45 @@ export function worstDrive(e: Entity): number {
   return b;
 }
 
+/** Cells away at which things can be made out now. */
+export const sightOf = (e: Entity, w: IWorld): number => Math.max(1, Math.round(e.pheno.sight * (0.5 + 0.5 * w.climate.daylight)));
+
 function moveOptions(e: Entity, sc: Scene, o: OptionSet): void {
   const w = sc.world, rng = sc.rng, size = w.size, cx = e.cell % size, cy = (e.cell / size) | 0;
-  const sight = Math.max(1, Math.round(e.pheno.sight * (0.5 + 0.5 * w.climate.daylight)));
-  const go = (cell: number, mat: number, other: number, rel: number, sure: number): number => {
+  const sight = sightOf(e, w);
+  const go = (cell: number, mat: number, other: number, rel: number, sure: number, serves = -1): number => {
     const d = Math.max(Math.abs((cell % size) - cx), Math.abs(((cell / size) | 0) - cy));
     const i = o.add(ACT.MOVE, cell, mat, other);
     o.set(i, C.RELIEF, rel * sure); o.set(i, C.DIST, clamp01(d / 14)); o.set(i, C.PLACEMEM, placeMemory(e, cell, size));
     if (mat >= 0) o.set(i, C.WORTH, worthOf(e, mat));
+    if (i >= 0) o.serves[i] = serves;
     return i;
   };
   /* A handful of glances; the best seen thing in each of two impressions becomes a destination. */
   for (let look = 0; look < 2; look++) {
-    let bc = -1, bm = -1, bv = -Infinity, br = 0;
+    let bc = -1, bm = -1, bv = -Infinity, br = 0, bs = -1;
     for (let k = 0; k < 7; k++) {
       const x = cx + rng.int(2 * sight + 1) - sight, y = cy + rng.int(2 * sight + 1) - sight;
       if (x < 0 || y < 0 || x >= size || y >= size) continue;
       const cell = y * size + x; if (cell === e.cell || !w.passable(cell)) continue;
-      if (w.fresh[cell]) { const v = 1 - e.water; note(e, cell, concept(CK.PLACE, 0), 0.6, sc.tick, size); if (v > bv) { bv = v; bc = cell; bm = -1; br = v; } }
-      const f = rng.int(w.flora.length + 2);
+      if (w.fresh[cell]) { const v = 1 - e.water; note(e, cell, concept(CK.PLACE, 0), 0.6, sc.tick, size); if (v > bv) { bv = v; bc = cell; bm = -1; br = v; bs = DRIVE.WATER; } }
+      const f = rng.int(w.flora.length + 3);
       const mat = f < w.flora.length ? w.floraMat[f] : f === w.flora.length ? w.preyMat : -1;
       const amt = f < w.flora.length ? w.flora[f][cell] : f === w.flora.length ? w.prey[cell] : 0;
       if (mat >= 0 && amt > 0.4) {
         const v = relief(e, w, mat) * clamp01(amt / 2) + worthOf(e, mat) * 0.3;
-        if (v > bv) { bv = v; bc = cell; bm = mat; br = relief(e, w, mat) * clamp01(amt / 2); }
+        if (v > bv) { bv = v; bc = cell; bm = mat; br = relief(e, w, mat) * clamp01(amt / 2); bs = DRIVE.ENERGY; }
+      } else if (f === w.flora.length + 2 && w.minerals.length) {
+        const k = rng.int(w.minerals.length), m = w.mineralMat[k];
+        if (w.minerals[k][cell] > 0.1) { const v = relief(e, w, m) + worthOf(e, m) * 0.3; if (v > bv) { bv = v; bc = cell; bm = m; br = relief(e, w, m); bs = -1; } }
       } else if (mat < 0) {
         const pl = w.piles.get(cell);
-        if (pl && pl.stacks.length) { const st = pl.stacks[rng.int(pl.stacks.length)], v = relief(e, w, st.mat) + worthOf(e, st.mat); if (v > bv) { bv = v; bc = cell; bm = st.mat; br = relief(e, w, st.mat); } }
+        if (pl && pl.stacks.length) { const st = pl.stacks[rng.int(pl.stacks.length)], v = relief(e, w, st.mat) + worthOf(e, st.mat); if (v > bv) { bv = v; bc = cell; bm = st.mat; br = relief(e, w, st.mat); bs = DRIVE.ENERGY; } }
         const su = w.structures.get(cell);
-        if (su) { const v = o.state[S.COLD] * su.insulation; if (v > bv) { bv = v; bc = cell; bm = -1; br = v; } }
+        if (su) { const v = o.state[S.COLD] * su.insulation; if (v > bv) { bv = v; bc = cell; bm = -1; br = v; bs = DRIVE.WARMTH; } }
       }
     }
-    if (bc >= 0) go(bc, bm, -1, br, 1);
+    if (bc >= 0) go(bc, bm, -1, br, 1, bs);
   }
   /* Remembered places: the best for each pressing need, and one at random. */
   let bestP = -1, bestV = -Infinity;
@@ -330,20 +348,34 @@ function moveOptions(e: Entity, sc: Scene, o: OptionSet): void {
   for (const pi of [bestP, e.places.length ? rng.int(e.places.length) : -1]) if (pi >= 0) {
     const p = e.places[pi]; if (p.cell === e.cell) continue;
     const m = conceptKind(p.concept) === CK.MATERIAL ? conceptRef(p.concept) : -1;
-    const i = go(p.cell, m, -1, placeRelief(e, w, p.concept), p.confidence);
-    if (i >= 0 && p.source >= 0) { o.heeds[i] = p.source; o.set(i, C.SIGNALLED, (e.rel.get(p.source)?.trust ?? 0.5) * (p.value >= 0 ? 1 : -1)); }
+    const i = go(p.cell, m, -1, placeRelief(e, w, p.concept), p.confidence, m >= 0 ? DRIVE.ENERGY : conceptKind(p.concept) === CK.PLACE ? DRIVE.WATER : -1);
+    if (i >= 0 && p.source >= 0) { o.heeds[i] = p.source; o.about[i] = p.concept; o.set(i, C.SIGNALLED, (e.rel.get(p.source)?.trust ?? 0.5) * (p.value >= 0 ? 1 : -1)); }
   }
-  /* Toward and away from someone in view, or the goal's subject wherever last seen. */
-  const nv = sc.near(e.cell, sight, near, e.id);
+  /* Toward and away from someone in view; the goal's subject if it is among them, else where it was last perceived. */
+  const nv = sc.near(e.cell, sight, near, e.id), g = e.goal;
+  const sought = g && (g.kind === GOAL.APPROACH || g.kind === GOAL.AVOID || g.kind === GOAL.HARM || g.kind === GOAL.HEED) ? g.ref : -1;
+  const awayFrom = (cell: number): number => {
+    const xx = cell % size, xy = (cell / size) | 0;
+    return clamp(cy + Math.sign(cy - xy || rng.int(3) - 1) * 4, 0, size - 1) * size + clamp(cx + Math.sign(cx - xx || rng.int(3) - 1) * 4, 0, size - 1);
+  };
+  const flip = (i: number): void => { if (i >= 0) { for (const f of [C.VALENCE, C.FAMILIAR, C.STRENGTH, C.LIKENESS]) o.set(i, f, -o.get(i, f)); o.aux[i] = 1; } };
+  let inView = false;
   if (nv > 0) {
-    const x = sc.byId.get(near[rng.int(nv)])!;
+    let id = near[rng.int(nv)];
+    if (sought >= 0) for (let k = 0; k < nv; k++) if (near[k] === sought) { id = sought; inView = true; }
+    const x = sc.byId.get(id)!, r = e.rel.get(id); if (r) r.seen = x.cell;
     if (x.cell !== e.cell) { const i = go(x.cell, -1, x.id, 0, 1); social(o, i, e, x, sc); }
-    const xx = x.cell % size, xy = (x.cell / size) | 0;
-    const ax = clamp(cx + Math.sign(cx - xx || rng.int(3) - 1) * 4, 0, size - 1), ay = clamp(cy + Math.sign(cy - xy || rng.int(3) - 1) * 4, 0, size - 1);
-    const away = ay * size + ax;
-    if (away !== e.cell && w.passable(away)) { const i = go(away, -1, x.id, 0, 1); if (i >= 0) { social(o, i, e, x, sc); o.set(i, C.VALENCE, -o.get(i, C.VALENCE)); o.set(i, C.FAMILIAR, -o.get(i, C.FAMILIAR)); o.set(i, C.STRENGTH, -o.get(i, C.STRENGTH)); o.set(i, C.LIKENESS, -o.get(i, C.LIKENESS)); o.aux[i] = 1; } }
+    const away = awayFrom(x.cell);
+    if (away !== e.cell && w.passable(away)) { const i = go(away, -1, x.id, 0, 1); social(o, i, e, x, sc); flip(i); }
   }
-  const g = e.goal;
+  if (sought >= 0 && !inView) {
+    const r = e.rel.get(sought);
+    if (r && r.seen === e.cell) r.seen = -1;
+    if (r && r.seen >= 0) for (const back of [false, true]) {
+      const cell = back ? awayFrom(r.seen) : r.seen; if (cell === e.cell || !w.passable(cell)) continue;
+      const i = go(cell, -1, sought, 0, 1); o.set(i, C.VALENCE, r.valence); o.set(i, C.FAMILIAR, r.familiarity); if (back) flip(i);
+    }
+  }
   if (g && g.kind === GOAL.REACH && g.ref !== e.cell) go(g.ref, -1, -1, 0, 1);
   if (g && g.kind === GOAL.REMAIN && g.ref !== e.cell) go(g.ref, -1, -1, 0, 1);
   /* And simply somewhere. */
@@ -360,7 +392,7 @@ function placeRelief(e: Entity, w: IWorld, con: number): number {
 function note(e: Entity, cell: number, con: number, value: number, tick: number, size: number): void {
   // Water sources are only noted when none nearby is remembered, so one river does not fill the whole map of memory.
   for (const p of e.places) {
-    if (p.concept !== con) continue;
+    if (p.concept !== con || p.source >= 0) continue; // a report is not confirmed by seeing water elsewhere
     const dx = (p.cell % size) - (cell % size), dy = ((p.cell / size) | 0) - ((cell / size) | 0);
     if (dx * dx + dy * dy < 36) { p.tick = tick; p.confidence = 1; return; }
   }
@@ -372,8 +404,8 @@ function goalFit(e: Entity, o: OptionSet, i: number): number {
     case GOAL.DRIVE:
       switch (g.ref) {
         case DRIVE.ENERGY: return m >= 0 && (a === ACT.INGEST || a === ACT.GATHER || a === ACT.TAKE || a === ACT.MOVE) ? clamp(rel * 1.5, -1, 1) : 0;
-        case DRIVE.WATER: return a === ACT.DRINK ? 1 : a === ACT.MOVE && m < 0 && x < 0 ? clamp01(rel) : 0;
-        case DRIVE.WARMTH: return a === ACT.IGNITE ? 0.6 : a === ACT.MOVE && m < 0 && x < 0 ? clamp01(rel) : 0;
+        case DRIVE.WATER: return a === ACT.DRINK ? 1 : a === ACT.MOVE && o.serves[i] === DRIVE.WATER ? clamp01(rel) : 0;
+        case DRIVE.WARMTH: return a === ACT.IGNITE ? 0.6 : a === ACT.MOVE && o.serves[i] === DRIVE.WARMTH ? clamp01(rel) : 0;
         case DRIVE.FATIGUE: case DRIVE.HEALTH: return a === ACT.REST ? 1 : 0;
         case DRIVE.LIBIDO: return a === ACT.MATE ? 1 : a === ACT.MOVE && x >= 0 && !away ? 0.4 : 0;
         case DRIVE.COMPANY: return a === ACT.MOVE && x >= 0 ? (away ? -0.6 : 0.6) : 0;

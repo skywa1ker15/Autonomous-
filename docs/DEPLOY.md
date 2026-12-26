@@ -107,7 +107,7 @@ Any small VM will do, including the free tiers some cloud providers offer. Avoid
 | `ALLOWED_ORIGINS` | see below | comma-separated page origins that may connect, or `*` |
 | `MAX_VIEWERS` | `100` | |
 
-Without `ALLOWED_ORIGINS`: when a token is set, pages from anywhere may connect as viewers; when none is set, only pages served by this server or from `localhost` may.
+Without `ALLOWED_ORIGINS`: when a token is set, pages from anywhere may connect as viewers; when none is set, only pages from `localhost`, or served by this server under an IP address or a local name (`nas`, `nas.local`), may. A server without a token that is reached through a public domain name must list that origin, e.g. `ALLOWED_ORIGINS=https://soul.example.org`: otherwise any website could point its own domain at your machine and take control of the world.
 
 ### TLS
 
@@ -144,7 +144,7 @@ The token travels in the address, so proxies may write it to their access logs. 
 
 ### Data and recovery
 
-`DATA_DIR` holds `<world>.dsoul` (latest snapshot), `<world>.dsoul.bak` (the one before), `<world>.json` (description) and `last` (which world to resume). Snapshots are written to a temporary file, flushed and renamed, so a crash cannot leave a half-written one in place. If the latest is unreadable, the previous one is used and this is logged. If neither is readable, their files are left untouched and a new world begins.
+`DATA_DIR` holds `<world>.dsoul` (latest snapshot), `<world>.dsoul.bak` (the one before), `<world>.json` (description) and `last` (which world to resume). Snapshots are written to a temporary file, flushed and renamed, so a crash cannot leave a half-written one in place. If the latest is unreadable, the previous one is used and this is logged. If neither is readable, their files are left untouched and a new world begins. If only the observer's record is unreadable (for example after an update changed its format), the world itself continues under a new id with observation starting afresh, and the earlier files are kept.
 
 A crash or power cut loses at most the time since the last save, normally 20 seconds. Back up by copying the directory, or with *Export* in the interface.
 

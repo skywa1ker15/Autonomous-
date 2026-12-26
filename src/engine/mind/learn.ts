@@ -47,7 +47,7 @@ export function endGoal(e: Entity, tick: number, outcome: 'met' | 'dropped' | 'd
   e.goalLog.push({ kind: g.kind, ref: g.ref, born: g.born, ended: tick, outcome, reward: g.reward });
   if (e.goalLog.length > GOALLOG_MAX) e.goalLog.shift();
   const span = Math.max(1, (tick - g.born) / 20);
-  e.goalValue[g.kind] += (clamp(g.reward / span + (outcome === 'met' ? 0.1 : outcome === 'dropped' ? -0.05 : 0), -1, 1) - e.goalValue[g.kind]) * 0.15;
+  e.goalValue[g.kind] += (clamp(g.reward / span, -1, 1) - e.goalValue[g.kind]) * 0.15;
   e.goal = null;
 }
 
@@ -75,12 +75,13 @@ export function reconsider(e: Entity, w: IWorld, tick: number, rng: Rng): void {
   };
   const d = worstDrive(e); offer(GOAL.DRIVE, d, driveLevel(e, d));
   if (e.libido > 0.6) offer(GOAL.DRIVE, DRIVE.LIBIDO, e.libido * 0.4);
+  offer(GOAL.DRIVE, DRIVE.COMPANY, (1 - e.companyLevel) * e.genome[G_CARE + DRIVE.COMPANY] * 0.4);
   if (e.mats.size) {
     let k = rng.int(e.mats.size); for (const b of e.mats.values()) if (k-- === 0) { if (held(e, b.mat) < 0.5) offer(GOAL.OBTAIN, b.mat, b.value * 0.8); break; }
   }
   if (e.rel.size) {
     let k = rng.int(e.rel.size); for (const [id, r] of e.rel) if (k-- === 0) {
-      offer(GOAL.APPROACH, id, r.valence * 0.6); offer(GOAL.AVOID, id, -r.valence * 0.45); offer(GOAL.HARM, id, -r.valence * 0.45 - 0.05);
+      offer(GOAL.APPROACH, id, r.valence * 0.5); offer(GOAL.AVOID, id, -r.valence * 0.5); offer(GOAL.HARM, id, -r.valence * 0.5);
       offer(GOAL.HEED, id, (r.trust - 0.5) * 0.6); break;
     }
   }
@@ -153,23 +154,25 @@ export function learnRecipe(e: Entity, r: Recipe): boolean {
   return true;
 }
 
-/** Watching someone: their act, its visible result, and whatever technique was on show. Copies are imperfect. */
+/** Watching someone: what they just finished, how it turned out, and whatever technique it showed. Copies are imperfect. */
 export function watch(e: Entity, x: Entity, o: OptionSet, tick: number, rng: Rng, newId: () => number, sink: EventSink | null): void {
   if (!rng.chance(e.pheno.plasticity * 0.6)) return;
-  const h = x.act * FEAT_N, k0 = e.pheno.learnRate * 0.25 * x.shown;
+  // Everything here pairs a finished act with its own outcome; what someone has just begun has no visible result yet.
+  const h = x.shownAct * FEAT_N, k0 = e.pheno.learnRate * 0.25 * x.shown;
   for (let k = 0; k < STATE_N; k++) e.learned[h + k] = clamp(e.learned[h + k] + k0 * o.state[k] * 0.3, -4, 4);
-  if (x.act === ACT.INGEST && x.actMat >= 0) {
-    const b = belief(e, x.actMat);
+  if (x.shownAct === ACT.INGEST && x.shownMat >= 0) {
+    const b = belief(e, x.shownMat);
     if (b.eaten < 1) { b.eat = b.eaten > 0 ? (b.eat + x.shown * 0.6) / 2 : x.shown * 0.6; b.eaten = 0.5; }
   }
-  if (x.act === ACT.COMBINE && x.recipes.length) {
-    const r = x.recipes[x.recipes.length - 1];
-    if (tick - r.tick < 12 && rng.chance(e.pheno.fidelity)) {
+  const used = x.shownRecipe;
+  if (used) {
+    const r = x.recipes.find(q => q.a === used.a && q.b === used.b && q.process === used.process);
+    if (r && rng.chance(e.pheno.fidelity)) {
       if (learnRecipe(e, { ...r, value: x.shown * 0.4, uses: 0, from: x.id, tick }) && r.out >= 0) sink?.(ev(EV.RECIPE_LEARNED, tick, e.id, x.id, e.cell, { m: r.out }));
     }
   }
-  if (x.enacting) {
-    const p = x.practices.find(q => q.id === x.enacting!.id);
+  if (x.shownPractice >= 0) {
+    const p = x.practices.find(q => q.id === x.shownPractice);
     if (p && !e.practices.some(q => q.id === p.id)) {
       const c: Practice = { id: p.id, parent: p.parent, steps: p.steps.map(s => ({ ...s })), value: x.shown * 0.4, uses: 0, from: x.id, tick };
       if (!rng.chance(e.pheno.fidelity)) { // a miscopy is a new thing with a known parent

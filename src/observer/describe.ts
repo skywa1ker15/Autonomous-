@@ -102,7 +102,8 @@ export class Describe {
    */
   episode(p: Episode): string {
     const m = conceptKind(p.concept) === CK.MATERIAL && p.concept >= 0 ? `, ${this.mat(conceptRef(p.concept))}` : '';
-    const who = p.other >= 0 ? `, involving #${p.other}` : '', at = p.cell >= 0 ? ` at ${this.place(p.cell)}` : '';
+    const undergone = p.by !== p.subject;
+    const who = p.other >= 0 ? `, ${undergone ? 'done by' : 'involving'} #${p.other}` : '', at = p.cell >= 0 ? ` at ${this.place(p.cell)}` : '';
     return `${ACT_NAMES[p.act] ?? 'something'}${m}${who}${at}${p.hops > 0 ? `, said to have happened to #${p.subject}` : ''}`;
   }
   goal(kind: number, ref: number): string {

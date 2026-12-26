@@ -11,6 +11,9 @@ const ORIGIN: Record<string, string> = { flora: 'plant', prey: 'flesh', mineral:
 const matName = (m: MaterialView): string => (m.words[0] ? `\u201c${m.words[0].text}\u201d` : `M${m.id}`);
 const existing = (m: MaterialView): number => m.inHands + m.inPiles + m.inStructures;
 const CAP = 160;
+/** The observer sends at most this many concepts, the most widely named first. */
+const WORDS_SENT = 60;
+const amount = (v: number): string => num(v, v < 10 ? 1 : 0);
 
 export class Culture {
   readonly el: HTMLElement;
@@ -68,13 +71,14 @@ export class Culture {
     const made = all.filter((m) => m.origin === 'compound').length;
     const by = { known: (m: MaterialView) => m.knownBy, amount: existing, recent: (m: MaterialView) => m.firstMadeAt, depth: (m: MaterialView) => m.depth }[this.sort];
     const items = all.filter((m) => !this.filter || (m.origin === 'compound') === (this.filter === 'compound')).sort((a, b) => by(b) - by(a) || a.id - b.id);
-    text(this.matInfo, `${count(all.length - made, 'natural material')}, ${int(made)} made by combining. Each outline is its twelve physical properties; the last number is units in hands, on the ground and in structures.${items.length > CAP ? ` Showing the first ${CAP}.` : ''}`);
+    const ever = this.ctx.state.stats.last('materials');
+    text(this.matInfo, `${count(all.length - made, 'natural material')}${made ? `, and ${int(made)} made by combining that still exist, are known or have a name${ever ? `, of ${int(ever)} materials there have ever been` : ''}` : (ever ?? 0) > all.length ? `. ${int(ever! - all.length)} more were made by combining, but none is left, known or named` : '. Nothing has been made by combining'}. Each outline is its twelve physical properties. Units are counted in hands, on the ground and in structures.${items.length > CAP ? ` Showing the first ${CAP}.` : ''}`);
     list(this.mats, items.slice(0, CAP), (m) => `${this.ctx.state.epoch}:${m.id}`, (m) => {
       const name = h('b'), meta = h('span', { class: 'meta' });
       const b = h('button', { on: { click: () => { this.openMat = this.openMat === m.id ? null : m.id; this.render(); if (this.openMat !== null) this.el.parentElement?.scrollTo(0, 0); } } }, glyph(m.props, 44), h('span', {}, name, meta));
       return { el: h('li', {}, b), update: (u) => {
         text(name, matName(u)); attr(b, 'aria-pressed', String(this.openMat === u.id));
-        text(meta, `${u.origin === 'compound' ? `known by ${int(u.knownBy)}` : ORIGIN[u.origin] ?? u.origin}, ${existing(u) >= 0.05 ? num(existing(u), existing(u) < 10 ? 1 : 0) : 'none left'}`);
+        text(meta, `${u.origin === 'compound' ? `known by ${int(u.knownBy)}` : ORIGIN[u.origin] ?? u.origin}, ${existing(u) >= 0.05 ? `${amount(existing(u))} units` : u.origin === 'compound' ? 'none left' : 'none gathered'}`);
       } };
     });
     this.material(all);
@@ -84,7 +88,7 @@ export class Culture {
     const m = this.openMat === null ? undefined : all.find((x) => x.id === this.openMat);
     show(this.detail, !!m);
     if (!m) { this.detailKey = ''; return; }
-    const key = JSON.stringify([this.ctx.state.epoch, m.id, m.words, Math.round(m.inHands), Math.round(m.inPiles), Math.round(m.inStructures), m.knownBy]);
+    const key = JSON.stringify([this.ctx.state.epoch, m.id, m.words, amount(m.inHands), amount(m.inPiles), amount(m.inStructures), m.knownBy]);
     if (key === this.detailKey) return;
     this.detailKey = key;
     const c = this.ctx.state.config, byId = new Map(all.map((x) => [x.id, x])), props = h('div', { class: 'meters tight' });
@@ -94,7 +98,7 @@ export class Culture {
       h('header', {}, h('h3', {}, matName(m), h('small', {}, `${m.words[0] ? `M${m.id}, ` : ''}${ORIGIN[m.origin] ?? m.origin}`)), iconButton('close', 'Close material', () => { this.openMat = null; this.render(); })),
       h('div', { class: 'mat-print' }, glyph(m.props, 216, true), props),
       h('p', { class: 'line' }, m.firstMadeBy >= 0 ? 'First made by ' : 'Occurs in nature.', m.firstMadeBy >= 0 ? idLink(this.ctx, m.firstMadeBy) : null, m.firstMadeAt >= 0 ? `, ${when(m.firstMadeAt, c)}. ${int(m.knownBy)} living know how.` : null),
-      h('p', { class: 'line' }, `${num(m.inHands, 0)} units held, ${num(m.inPiles, 0)} lying loose, ${num(m.inStructures, 0)} in structures.`),
+      h('p', { class: 'line' }, `${amount(m.inHands)} units held, ${amount(m.inPiles)} lying loose, ${amount(m.inStructures)} in structures.`),
       h('p', { class: 'line' }, m.words.length ? `Called ${m.words.map((w) => `\u201c${w.text}\u201d by ${w.users}`).join(', ')}.` : 'No shared word for it.'),
       ...(m.parents ? [sub('Ancestry', 'what it is made of, back to natural matter'), this.ancestry(m, byId)] : []));
     if (refocus) this.detail.querySelector('button')?.focus({ preventScroll: true });
@@ -119,7 +123,7 @@ export class Culture {
     const q = this.wordFilter;
     const items = all.filter((w) => !q || w.concept.toLowerCase().includes(q) || w.forms.some((f) => f.text.includes(q)));
     const contested = all.filter((w) => w.forms.length > 1).length;
-    text(this.wordInfo, all.length ? `${count(all.length, 'concept')} with a form in use, ${int(contested)} with more than one competing. Bars show how many of the living use each.${items.length > CAP ? ` Showing the first ${CAP}.` : ''}` : 'No two individuals share a form for anything yet.');
+    text(this.wordInfo, all.length ? `${all.length < WORDS_SENT ? `${count(all.length, 'concept')} with a form in use` : `The ${int(all.length)} concepts most widely named`}, ${int(contested)} with more than one form competing. Numbers are how many of the living use a form, bars its share among the forms for that concept.${items.length > CAP ? ` Showing the first ${CAP}.` : ''}` : 'No two individuals share a form for anything yet.');
     const users = (w: WordView): number => w.forms.reduce((a, f) => a + f.users, 0);
     list(this.words, items.slice().sort((a, b) => users(b) - users(a)).slice(0, CAP), (w) => w.concept, (w) => {
       const forms = h('div', { class: 'forms' });
@@ -139,7 +143,7 @@ export class Culture {
     const flat: { p: PracticeView; depth: number }[] = [], seen = new Set<number>();
     const walk = (id: number, depth: number): void => { for (const p of (kids.get(id) ?? []).sort((a, b) => b.holders - a.holders)) if (!seen.has(p.id)) { seen.add(p.id); flat.push({ p, depth }); walk(p.id, depth + 1); } };
     walk(-1, 0);
-    text(this.treeInfo, all.length ? `${count(all.length, 'practice')}: learned sequences of acts that are repeated as one. Indented beneath the practice each was altered from.${flat.length > CAP ? ` Showing the first ${CAP}.` : ''}` : 'No sequence of acts has been learned as a practice yet.');
+    text(this.treeInfo, all.length ? `${count(this.ctx.state.stats.last('practices') ?? all.filter((p) => p.holders > 0).length, 'practice')} held by the living: learned sequences of acts that are repeated as one. Indented beneath the practice each was altered from, whether or not anyone still holds that one.${flat.length > CAP ? ` Showing the first ${CAP}.` : ''}` : 'No sequence of acts has been learned as a practice yet.');
     const mark = this.markPractice;
     let cut = flat.slice(0, CAP);
     if (mark !== null && !cut.some((x) => x.p.id === mark)) cut = [...cut, ...flat.filter((x) => x.p.id === mark)];

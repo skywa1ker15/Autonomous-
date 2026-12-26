@@ -36,13 +36,13 @@ export class Masthead {
     const n = state.population();
     text(this.living, s.phase === 'extinct' ? 'No one alive' : `${int(n)} alive`);
 
-    const where = s.mode === 'server' ? 'Live on server' : 'Running in this browser tab';
+    const where = s.mode === 'server' ? 'Live on server' : 'Running in this tab';
     const lost = state.link !== 'open';
     const label = lost ? 'Connection lost' : s.phase === 'running' ? where : s.phase === 'paused' ? 'Paused' : s.phase === 'dormant' ? 'Stopped' : s.phase === 'catching-up' ? 'Catching up'
       : moving(s) ? 'Extinct, land running' : 'Extinct, paused';
     text(this.status, label);
     attr(this.dot, 'data-s', lost ? 'lost' : moving(s) || s.phase === 'catching-up' ? 'live' : 'still');
-    text(this.saved, !s.durable ? 'Not being saved: storage unavailable' : s.savedAt ? `Saved ${realSpan(Date.now() - s.savedAt)} ago` : 'Not saved yet');
+    text(this.saved, !s.durable ? 'Not being saved from this tab' : s.savedAt ? `Saved ${realSpan(Date.now() - s.savedAt)} ago` : 'Not saved yet');
     this.saved.classList.toggle('bad', !s.durable);
   }
 

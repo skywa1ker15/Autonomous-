@@ -58,11 +58,13 @@ export function openWorkerLink(): Link {
 const BACKOFF_MIN = 500, BACKOFF_MAX = 15_000;
 /** The server speaks at least every 10 s; longer silence means the connection is dead even if the socket has not noticed. */
 const SILENCE_MS = 35_000;
+/** An exported world is one message, during which nothing else can arrive. */
+const SILENCE_EXPORT_MS = 15 * 60_000;
 
 /** A world running on a server, whether or not anyone is connected. */
 export function openServerLink(url: string): Link {
   const ch = new Channel();
-  let ws: WebSocket | null = null, closed = false, delay = BACKOFF_MIN, heard = 0;
+  let ws: WebSocket | null = null, closed = false, delay = BACKOFF_MIN, heard = 0, patience = SILENCE_MS;
   let retry: ReturnType<typeof setTimeout> | undefined;
   /** commands given before the first connection; later ones are not queued, because acting on them minutes afterwards would surprise */
   let waiting: Command[] | null = [];
@@ -83,7 +85,7 @@ export function openServerLink(url: string): Link {
     try { s = new WebSocket(url); } catch (e) { console.error(e); closed = true; ch.set('lost'); return; } // malformed or insecure address: retrying cannot help
     ws = s; s.binaryType = 'arraybuffer';
     s.onopen = () => {
-      heard = Date.now(); ch.set('open');
+      heard = Date.now(); patience = SILENCE_MS; ch.set('open');
       s.send(encode(opening));
       for (const c of watching.values()) s.send(encode(c));
       for (const c of waiting ?? []) s.send(encode(c));
@@ -93,11 +95,12 @@ export function openServerLink(url: string): Link {
       heard = Date.now(); delay = BACKOFF_MIN;
       let m: HostMsg;
       try { m = decode(new Uint8Array(e.data)) as HostMsg; } catch (err) { console.error(err); s.close(); return; }
+      if (m.t === 'export') patience = SILENCE_MS;
       ch.emit(m);
     };
     s.onclose = () => { if (ws === s) again(); };
   };
-  const watchdog = setInterval(() => { const s = ws; if (s && s.readyState === WebSocket.OPEN && Date.now() - heard > SILENCE_MS) { again(); s.close(); } }, 5000);
+  const watchdog = setInterval(() => { const s = ws; if (s && s.readyState === WebSocket.OPEN && Date.now() - heard > patience) { again(); s.close(); } }, 5000);
   // Do not sit out a long back-off when the network has just returned.
   const online = (): void => { if (!ws && !closed) { delay = BACKOFF_MIN; clearTimeout(retry); connect(); } };
   addEventListener('online', online);
@@ -108,6 +111,7 @@ export function openServerLink(url: string): Link {
       if (c.t === 'open') opening = c;
       const subscription = c.t === 'inspect' || c.t === 'inspectCommunity' || c.t === 'inspectCell';
       if (subscription) watching.set(c.t, c);
+      if (c.t === 'export') patience = SILENCE_EXPORT_MS;
       if (ws?.readyState === WebSocket.OPEN) ws.send(encode(c));
       else if (waiting && c.t !== 'open' && !subscription) waiting.push(c);
     },

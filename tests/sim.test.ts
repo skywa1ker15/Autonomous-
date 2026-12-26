@@ -3,7 +3,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { decode, encode } from '../src/engine/core/codec.ts';
 import { makeConfig } from '../src/engine/config.ts';
 import { G_CARE, HEAD_N, founderGenome, rewardWeights } from '../src/engine/mind/genome.ts';
-import { Rng } from '../src/engine/core/rng.ts';
+import { Rng, hash32 } from '../src/engine/core/rng.ts';
 import { Sim } from '../src/engine/Sim.ts';
 import { ACT_COUNT, DRIVE, EV, type SimEvent } from '../src/engine/types.ts';
 
@@ -44,6 +44,47 @@ describe('causality', () => {
       for (const r of e.rel.values()) { expect(Math.abs(r.valence)).toBeLessThanOrEqual(1); expect(r.trust).toBeGreaterThanOrEqual(0); expect(r.trust).toBeLessThanOrEqual(1); }
       expect(s.world.passable(e.cell)).toBe(true);
     }
+  });
+});
+
+describe('conservation and honest information', () => {
+  it('matter is neither made nor lost: land, hands, bodies and flows balance through births, deaths, craft, fire and exchange', () => {
+    for (const seed of [2, 6]) {
+      const s = new Sim(makeConfig({ seed })), w = s.world;
+      const total = (): number => {
+        let m = 0; for (const f of w.flora) for (const x of f) m += x; for (const x of w.prey) m += x; for (const f of w.minerals) for (const x of f) m += x;
+        for (const p of w.piles.values()) for (const k of p.stacks) m += k.qty; for (const p of w.structures.values()) for (const k of p.stacks) m += k.qty;
+        for (const e of s.entities) { m += e.mass; for (const k of e.inv) m += k.qty; }
+        return m + s.flows.eaten + s.flows.lost - w.ledger.grown + w.ledger.decayed + w.ledger.burned;
+      };
+      const t0 = total(); let births = 0; s.sink = e => { if (e.k === EV.BIRTH) births++; };
+      run(s, 2600); expect(births).toBeGreaterThan(0); expect(Math.abs(total() - t0)).toBeLessThan(0.02);
+      for (const e of s.entities) expect(e.mass).toBeGreaterThan(0);
+    }
+  });
+
+  it('onlookers pair a finished act with its own outcome', () => {
+    const s = new Sim(makeConfig({ seed: 6 })); let seen = 0;
+    for (let i = 0; i < 400; i++) {
+      const before = new Map(s.entities.map(e => [e.id, [e.act, e.actMat, e.decisions.length ? e.decisions[e.decisions.length - 1] : null] as const])); s.step();
+      for (const e of s.entities) { const b = before.get(e.id), d = e.decisions[e.decisions.length - 1]; if (!b?.[2] || !d || d.tick !== s.tick - 1) continue; expect(e.shownAct).toBe(b[0]); expect(e.shownMat).toBe(b[1]); expect(e.shown).toBeCloseTo(Math.max(-1, Math.min(1, b[2].reward)), 6); seen++; }
+    }
+    expect(seen).toBeGreaterThan(1000);
+  });
+
+  it('a signal about a place nobody present can see carries no fact about that place', () => {
+    const s = new Sim(makeConfig({ seed: 6 })); run(s, 5);
+    type Inner = { context(x: unknown, cell: number, speaker: unknown, act: number): void; ctx: number[] };
+    const inner = s as unknown as Inner, [a, b] = s.entities, size = s.cfg.size, far = (b.cell + (size >> 1) * size) % (size * size);
+    a.inv = []; a.energy = a.water = a.warmth = a.health = 1; a.fatigue = 0;
+    s.world.addPile(far, 3, 5, -1, s.tick); inner.context(b, far, a, -1); expect(inner.ctx).toEqual([]);
+    s.world.addPile(b.cell, 3, 5, -1, s.tick); inner.context(b, b.cell, a, -1); expect(inner.ctx.length).toBeGreaterThan(0);
+  });
+
+  it('no two bodies have a standing order of precedence', () => {
+    let first = 0; const n = 3000, N = 100;
+    for (let t = 0; t < n; t++) { const h = hash32(t, 6), st = (h >>> 1) % N, back = (h & 1) === 1, pos = (i: number): number => back ? (st - i + N) % N : (i - st + N) % N; if (pos(10) < pos(11)) first++; }
+    expect(first / n).toBeGreaterThan(0.45); expect(first / n).toBeLessThan(0.55);
   });
 });
 

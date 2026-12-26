@@ -36,8 +36,14 @@ export class Intervene {
       block('Fire', 'Sets fire to one place. It spreads, or not, by what is there to burn.', this.placeNote, h('div', {}, this.burn)),
       h('section', { class: 'sec' }, h('h3', {}, 'Recorded interventions'), this.past, this.pastNone));
   }
+  /** Takes back an act that was asked about but not yet done. True when there was one. */
+  cancel(): boolean {
+    if (this.confirm.hidden) return false;
+    show(this.confirm, false); this.confirm.replaceChildren();
+    return true;
+  }
   private ask(what: string, i: Intervention): void {
-    const close = (): void => { show(this.confirm, false); this.confirm.replaceChildren(); };
+    const close = (): void => { this.cancel(); };
     const go = button('Do it and record it', () => { this.ctx.send({ t: 'intervene', what: i }); close(); this.ctx.announce('Intervention sent.'); }, 'btn danger');
     this.confirm.replaceChildren(h('p', {}, what), h('p', { class: 'note' }, 'This will stand in the record of this world for as long as it is kept.'), h('div', { class: 'row' }, go, button('Leave the world alone', close)));
     show(this.confirm, true);
@@ -47,6 +53,9 @@ export class Intervene {
   render(): void {
     const { state } = this.ctx, n = state.config.floraSpecies, p = state.place;
     if (this.species.length !== n) this.species.replaceChildren(...Array.from({ length: n }, (_, i) => h('option', { value: String(i) }, `Plant species ${i + 1}`)));
+    // The same matter the culture book lists: species are registered as materials in their own order.
+    const plants = (state.culture?.materials ?? []).filter((m) => m.origin === 'flora').sort((a, b) => a.id - b.id);
+    if (plants.length === n) plants.forEach((m, i) => text(this.species.options[i], `Species ${i + 1}, M${m.id}${m.words[0] ? ` \u201c${m.words[0].text}\u201d` : ''}`));
     this.burn.disabled = !p;
     text(this.placeNote, p ? `Chosen: place ${p.cell % state.config.size}, ${Math.floor(p.cell / state.config.size)}.` : 'Choose a place first by selecting bare ground in the world.');
     const past = state.log.entries.filter((e) => e.kind === 'intervention').reverse();

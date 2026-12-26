@@ -97,6 +97,18 @@ export function schedule(fn: () => void): void {
   });
 }
 
+/** Arrow keys walk a radio group, as they do in a native one. */
+export function arrows(group: HTMLElement): void {
+  group.addEventListener('keydown', (e) => {
+    const d = e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 0;
+    const all = [...group.querySelectorAll<HTMLElement>('[role=radio]')].filter((b) => !b.hidden), i = all.indexOf(e.target as HTMLElement);
+    if (!d || i < 0) return;
+    e.preventDefault(); e.stopPropagation();
+    const next = all[(i + d + all.length) % all.length];
+    next.click(); next.focus({ preventScroll: true });
+  });
+}
+
 let ids = 0;
 export const uid = (p: string): string => `${p}-${++ids}`;
 

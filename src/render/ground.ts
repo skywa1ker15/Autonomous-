@@ -3,7 +3,7 @@ import {
   RGBAFormat, ShaderMaterial, UnsignedByteType, Vector4, type Scene, type IUniform,
 } from 'three';
 import type { LayersMsg } from '../host/protocol.ts';
-import { COMMON, SPLINE, type Shared } from './glsl.ts';
+import { COMMON, SPLINE, UNTONE, type Shared } from './glsl.ts';
 import { INK, LENS, TEMP_RANGE, linearColor, rampBytes, type Lens } from './palette.ts';
 import type { Relief } from './relief.ts';
 
@@ -78,6 +78,7 @@ void main() { vP = position; gl_Position = projectionMatrix * viewMatrix * vec4(
 const GROUND_FRAG = /* glsl */ `
 ${COMMON}
 ${SPLINE}
+${UNTONE}
 uniform sampler2D uRamp, uComm, uCommStyle;
 uniform vec4 uPickA, uPickB, uPickC;
 uniform float uCommOn, uCommSel;
@@ -149,14 +150,11 @@ void main() {
   // Below the waterline the bed is only a dark form seen through glass.
   alb = mix(vec3(0.045, 0.060, 0.078) * (0.8 + 0.5 * crest), alb, land);
 
-  float lens = uGroundLens;
   float v = clamp(dot(A, uPickA) + dot(B, uPickB) + dot(texture(uLayC, uv), uPickC), 0.0, 1.0);
   vec3 data = toLinear(texture(uRamp, vec2(v * (255.0 / 256.0) + 0.5 / 256.0, 0.5)).rgb);
-  alb = mix(alb, data * mix(0.34, 0.52, land), lens);
 
   float sun = smoothstep(-0.07, 0.1, uSunTan - rl.a) * stormShade(vP.xz);
-  vec3 col = lit(alb, n, mix(sun, 0.45 + 0.55 * sun, lens), ax.r * ax.r);
-  col += lens * data * 0.24 * ax.r;
+  vec3 col = lit(alb, n, sun, ax.r * ax.r);
 
   // Light that bodies and fires throw on the ground around them.
   vec4 lamp = texture(uLight, uv);
@@ -166,15 +164,20 @@ void main() {
   col += uEmber * (alb * 5.0 + 0.05) * fire * (1.6 - 0.8 * uDay + 0.35 * sin(uTime * 7.0 + vP.x * 3.0) * uMotion) * land;
 
   vec3 V = normalize(cameraPosition - vP), H = normalize(V + uSunDir);
-  float gloss = max(wet * 1.0, max(path * 0.18, snow * 0.12)) * (1.0 - lens * 0.7);
+  float gloss = max(wet * 1.0, max(path * 0.18, snow * 0.12));
   vec3 wn = n;
   if (wet > 0.0) {
     float s = uTime * 0.5 * uMotion;
     wn = normalize(mix(vec3(rl.r, 1.0, rl.g), vec3(0.0, 1.0, 0.0), 0.6) + 0.16 * near * vec3(vnoise(vP.xz * 4.0 + s) - 0.5, 0.0, vnoise(vP.zx * 4.0 - s) - 0.5));
     float f = 0.05 + 0.6 * pow(1.0 - max(0.0, dot(wn, V)), 4.0);
-    col = mix(col, vec3(0.012, 0.024, 0.038) * (0.4 + uDay) + studio(reflect(-V, wn)) * (0.12 + f), wet * 0.92 * (1.0 - 0.7 * lens));
+    col = mix(col, vec3(0.012, 0.024, 0.038) * (0.4 + uDay) + studio(reflect(-V, wn)) * (0.12 + f), wet * 0.92);
   }
   col += uSunCol * gloss * sun * (0.16 * pow(max(0.0, dot(wn, H)), 160.0) + 0.03 * pow(max(0.0, dot(wn, H)), 14.0));
+
+  // A lens is a measurement, not a scene: level ground shows exactly the colour its legend gives the value, at any hour
+  // and in any weather. Only the shape of the land still shades it, from a light that never moves.
+  float form = clamp(0.35 + 0.65 * dot(n, vec3(-0.68, 0.71, 0.18)) / 0.71, 0.45, 1.12);
+  col = mix(col, untone(data * form), uGroundLens);
 
   // Survey lines.
   float step1 = uSize / 128.0;
@@ -288,7 +291,7 @@ void main() {
   float ice = smoothstep(-1.5, -7.0, cold + (vnoise(q * 0.9) - 0.5) * 3.0);
   col = mix(col, lit(vec3(0.34, 0.38, 0.44), n, sun, 1.0), ice * 0.72);
   alpha = mix(alpha, 0.96, ice);
-  alpha *= mix(1.0, 0.42, uGroundLens);
+  alpha *= mix(1.0, 0.16, uGroundLens);
   // fine graticule on the glass, as on an instrument's dial
   vec2 gr = q / 16.0; vec2 gw = fwidth(gr);
   vec2 gl = 1.0 - smoothstep(vec2(0.0), vec2(1.2), abs(fract(gr - 0.5) - 0.5) / max(gw, 1e-5));

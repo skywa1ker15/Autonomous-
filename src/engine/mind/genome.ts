@@ -72,7 +72,8 @@ const headAt = (act: number, f: number): number => G_HEAD + act * FEAT_N + f;
 /**
  * Bodily reflexes present in founders: an animal that has never eaten still mouths food when hungry.
  * Only self-maintenance is listed. No entry concerns another individual except mating readiness, and
- * every value is heritable and free to drift, invert or vanish.
+ * every value is heritable and free to drift, invert or vanish. Acts that are not self-maintenance start
+ * with a small reluctance, the same for giving, seizing, striking and swapping.
  */
 const REFLEX: readonly (readonly [act: number, feature: number, value: number])[] = [
   [ACT.REST, S.TIRED, 1.2], [ACT.REST, S.DARK, 0.15], [ACT.REST, S.HUNGER, -0.4], [ACT.REST, S.THIRST, -0.4],
@@ -80,13 +81,15 @@ const REFLEX: readonly (readonly [act: number, feature: number, value: number])[
   [ACT.DRINK, S.THIRST, 2], [ACT.DRINK, S.BIAS, -0.35],
   [ACT.GATHER, CO + C.RELIEF, 1.6], [ACT.GATHER, S.HUNGER, 0.35], [ACT.GATHER, S.LARDER, -0.5], [ACT.GATHER, S.LOAD, -0.3],
   [ACT.TAKE, CO + C.RELIEF, 1.6], [ACT.TAKE, S.LARDER, -0.3], [ACT.TAKE, S.BIAS, -0.05],
-  [ACT.MOVE, CO + C.RELIEF, 1.5], [ACT.MOVE, CO + C.DIST, -0.25], [ACT.MOVE, CO + C.GOAL, 0.3], [ACT.MOVE, S.TIRED, -0.2],
+  [ACT.MOVE, CO + C.RELIEF, 1.5], [ACT.MOVE, CO + C.DIST, -0.25], [ACT.MOVE, S.TIRED, -0.2],
   [ACT.MATE, S.LIBIDO, 0.9], [ACT.MATE, S.BIAS, -0.5], [ACT.MATE, S.HUNGER, -0.3],
   [ACT.PUT, S.BIAS, -0.2], [ACT.AFFIX, S.BIAS, -0.15], [ACT.COMBINE, S.BIAS, -0.15], [ACT.GIVE, S.BIAS, -0.2],
   [ACT.SEIZE, S.BIAS, -0.2], [ACT.STRIKE, S.BIAS, -0.2], [ACT.SIGNAL, S.BIAS, -0.2], [ACT.INSCRIBE, S.BIAS, -0.25],
   [ACT.SWAP, S.BIAS, -0.2], [ACT.IGNITE, S.BIAS, -0.35],
 ];
-/** Homeostatic drives hurt when unmet (mean 1). Everything that involves others, or possessions, has mean 0. */
+/** Any objective makes the acts that serve it a little more attractive, whatever the objective. */
+const GOAL_PULL = 0.3;
+/** Homeostatic drives hurt when unmet. Everything that involves others, or possessions, has mean 0, except mating urge (0.4). */
 const CARE_MEAN: readonly (readonly [number, number])[] = [
   [DRIVE.ENERGY, 1], [DRIVE.WATER, 1], [DRIVE.WARMTH, 0.8], [DRIVE.FATIGUE, 0.5], [DRIVE.HEALTH, 1.2], [DRIVE.STRESS, 0.4],
   [DRIVE.COMPANY, 0], [DRIVE.NOVELTY, 0], [DRIVE.LIBIDO, 0.4], [DRIVE.KIN, 0], [DRIVE.HOLDING, 0],
@@ -99,6 +102,7 @@ export function founderGenome(rng: Rng, cfg: WorldConfig, siteShift: Float32Arra
   for (let i = 0; i < GOAL_COUNT; i++) g[G_GOAL + i] = rng.gauss() * v * 0.5;
   for (let i = G_HIDDEN; i < G_HEAD; i++) g[i] = rng.gauss() * 0.8;
   for (let i = G_HEAD; i < GENOME_N; i++) g[i] = rng.gauss() * v * 0.25;
+  for (let a = 0; a < ACT_COUNT; a++) g[headAt(a, CO + C.GOAL)] += GOAL_PULL * cfg.founderInstinct;
   for (const [a, f, x] of REFLEX) g[headAt(a, f)] += x * cfg.founderInstinct;
   return g;
 }

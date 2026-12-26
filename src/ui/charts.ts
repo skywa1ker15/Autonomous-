@@ -109,7 +109,7 @@ export class LineChart {
       for (let x = 0; x < b.n.length; x++) {
         if (!b.n[x]) continue;
         px = x + 0.5; py = y(b.mean[x]); points++;
-        if (first) { g.moveTo(px, py); first = false; } else g.lineTo(px, py);
+        if (first) { if (x > 2) { g.moveTo(0.5, py); g.lineTo(px, py); } else g.moveTo(px, py); first = false; } else g.lineTo(px, py);
       }
       g.stroke();
       if (points === 1) { g.fillStyle = l.color; g.beginPath(); g.arc(px, py, 2.5, 0, 7); g.fill(); }

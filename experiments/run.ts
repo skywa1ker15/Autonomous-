@@ -12,7 +12,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { makeConfig, ticksPerYear, type WorldConfig } from '../src/engine/config.ts';
 import { Sim } from '../src/engine/Sim.ts';
-import { ACT_NAMES, ACT_COUNT } from '../src/engine/types.ts';
+import { ACT_NAMES, ACT_COUNT, CAUSE_NAMES, EV } from '../src/engine/types.ts';
 import { Observer } from '../src/observer/Observer.ts';
 
 interface Job { label: string; config: Partial<WorldConfig>; years: number; minutes: number; at: number; temperature: number }
@@ -25,7 +25,8 @@ interface Result {
 
 function live(job: Job): Result {
   const cfg = makeConfig(job.config), sim = new Sim(cfg), ob = new Observer(sim), year = ticksPerYear(cfg);
-  sim.sink = e => ob.onEvent(e);
+  const causes: Record<string, number> = {};
+  sim.sink = e => { if (e.k === EV.DEATH) { const c = CAUSE_NAMES[e.m!]; causes[c] = (causes[c] ?? 0) + 1; } ob.onEvent(e); };
   const end = job.years * year, t0 = performance.now(), limit = job.minutes * 60000;
   const trajectory: number[] = [sim.entities.length]; let peak = sim.entities.length, stopped: Result['stopped'] = 'finished';
   const tally = new Float64Array(ACT_COUNT); let base = new Map<number, Float32Array>(), before: Record<string, number> | null = null;
@@ -47,10 +48,8 @@ function live(job: Job): Result {
   }
   const rows = ob.statRows(-1), k = (n: string): number => 1 + ob.statKeys.indexOf(n), last = rows[rows.length - 1] ?? [];
   const val = (n: string): number => Math.round((last[k(n)] ?? 0) * 1000) / 1000;
-  const causes: Record<string, number> = {};
   const g = ob.graph(), c = ob.culture(), wm = sim.world.materials;
   const chron = ob.chronicle(Number.MAX_SAFE_INTEGER, 6000).entries;
-  for (const e of chron) if (e.kind.toUpperCase() === 'DEATH') { const m = /of (\w+)/.exec(e.text); if (m) causes[m[1]] = (causes[m[1]] ?? 0) + 1; }
   return {
     label: job.label, years: Math.round(10 * sim.tick / year) / 10, stopped, population: sim.entities.length, peak, trajectory,
     generation: sim.entities.reduce((m, e) => Math.max(m, e.generation), 0), births: sim.nextId - 1 - cfg.founders, deaths: sim.nextId - 1 - sim.entities.length,
@@ -86,7 +85,7 @@ else {
     '| Run | Ended | Year | Population | Peak | Gen. | Births | Materials | Depth | Communities (largest) | Word agreement | Structures |', '|---|---|---|---|---|---|---|---|---|---|---|---|',
     ...results.map(r => `| ${r.label} | ${r.stopped} | ${r.years} | ${r.population} | ${r.peak} | ${r.generation} | ${r.births} | ${r.materials} | ${r.depth} | ${r.communities} (${r.largest}) | ${r.agreement} | ${r.structures} |`), '',
     '## Population by year', '', ...results.map(r => `- ${r.label}: ${r.trajectory.join(' ')}`), '', '## Patterns the observer found present at the end', '',
-    ...results.flatMap(r => [`### ${r.label}`, '', ...(r.patterns.length ? r.patterns.map(p => `- **${p.title}** — ${p.evidence}`) : ['- none']), '', ...(r.mixBefore ? [`Acts in the 5 years before the change (%): ${JSON.stringify(r.mixBefore)}`, '', `Acts from 2 years after it (%): ${JSON.stringify(r.mix)}`, ''] : [`Acts (%): ${JSON.stringify(r.mix)}`, ''])])].join('\n');
+    ...results.flatMap(r => [`### ${r.label}`, '', ...(r.patterns.length ? r.patterns.map(p => `- **${p.title}** — ${p.evidence}`) : ['- none']), '', `Deaths by cause: ${Object.entries(r.causes).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(', ') || 'none'}`, '', ...(r.mixBefore ? [`Acts in the 5 years before the change (%): ${JSON.stringify(r.mixBefore)}`, '', `Acts from 2 years after it (%): ${JSON.stringify(r.mix)}`, ''] : [`Acts (%): ${JSON.stringify(r.mix)}`, ''])])].join('\n');
   writeFileSync(`experiments/results/${name}.md`, md);
   console.log(`→ experiments/results/${name}.md`);
 }

@@ -7,7 +7,7 @@ import { NX, NY, fbm, generateTerrain, neighbourTable } from './terrain.ts';
 import type { TerrainData } from './terrain.ts';
 import { generateFauna, generateFlora, generateMineralProps, placeMinerals } from './species.ts';
 import type { FaunaParams, FloraParams } from './species.ts';
-import { makeLaws, react } from './chemistry.ts';
+import { makeLaws, OPEN_FIRE, react } from './chemistry.ts';
 import type { ChemLaws } from './chemistry.ts';
 
 /**
@@ -483,7 +483,10 @@ export class World implements IWorld {
     if (!(qty > 0) || !this.materials[mat] || !this.inside(cell)) return;
     let p = this.piles.get(cell);
     if (!p) { p = { cell, stacks: [], depositor: who, tick }; this.piles.set(cell, p); }
-    p.depositor = who; p.tick = tick;
+    // A heap is taken to be whoever's who laid down most of it at once; a crumb does not change that.
+    let had = 0; for (const s of p.stacks) had += s.qty;
+    if (qty >= had) p.depositor = who;
+    p.tick = tick;
     add(p.stacks, mat, qty);
   }
   takePile(cell: number, mat: number, qty: number): number {
@@ -557,14 +560,15 @@ export class World implements IWorld {
    * Sets a cell alight with `fuel` units of burning matter brought to it (0 = a bare spark, which only
    * takes where there is dry fuel already). Water never burns. Emits FIRE if a new fire took hold.
    */
-  ignite(cell: number, fuel: number): void {
-    if (!this.inside(cell) || this.terrain[cell] < LAND) return;
+  ignite(cell: number, fuel: number): boolean {
+    if (!this.inside(cell) || this.terrain[cell] < LAND) return false;
     const dry = this.dryness(cell), here = this.fuelAt(cell);
     const burnFor = Math.max(0, fuel) * 6 * (0.5 + 0.5 * dry) + (dry * here > 0.15 ? 4 : 0);
-    if (burnFor < 1) return;
+    if (burnFor < 1) return this.fire[cell] > 0;
     const fresh = this.fire[cell] <= 0;
     this.fire[cell] = Math.min(MAX_FIRE, Math.max(0, this.fire[cell]) + burnFor);
     if (fresh) { this.burning.push(cell); this.emit(EV.FIRE, cell, this.fire[cell]); }
+    return true;
   }
 
   /**
@@ -662,13 +666,13 @@ export class World implements IWorld {
     return id;
   }
 
-  combine(a: number, b: number, process: number, who: number, tick: number): number {
+  combine(a: number, b: number, process: number, who: number, tick: number, fireHere = false): number {
     const A = this.materials[a], B = this.materials[b];
     if (!A || !B || !(process >= 0 && process < 4)) return -1;
-    const lo = Math.min(a, b), hi = Math.max(a, b), key = (lo * MAX_MATERIALS + hi) * 4 + process;
+    const lo = Math.min(a, b), hi = Math.max(a, b), heat = fireHere && process === 2 ? 1 : 0, key = ((lo * MAX_MATERIALS + hi) * 4 + process) * 2 + heat;
     let id = this.memo.get(key);
     if (id === undefined) {
-      id = react(this.laws, A.props, B.props, process, this.out) ? this.resolve(lo, hi, process) : -1;
+      id = react(this.laws, A.props, B.props, process, this.out, heat ? OPEN_FIRE : 0) ? this.resolve(lo, hi, process) : -1;
       if (this.memo.size >= 1 << 18) this.memo.clear();
       this.memo.set(key, id);
     }

@@ -55,7 +55,8 @@ interface Viewer {
   entity: number | null; community: number | null; cell: number | null;
   sentAt: { entity: number; community: number; cell: number };
 }
-interface Living { sim: ISim; observer: IObserver }
+/** `anew`: why the stored measurements could not be used, '' if they were */
+interface Living { sim: ISim; observer: IObserver; anew: string }
 
 /** Give queued messages a turn, then continue at once (timers would add a 4 ms floor in browsers). */
 const soon: (fn: () => void) => void = typeof setImmediate === 'function' ? (fn) => { setImmediate(fn); } : (() => {
@@ -280,7 +281,7 @@ export class WorldHost {
 
   private async begin(cfg: WorldConfig): Promise<void> {
     const sim = this.o.engine.create(cfg);
-    const made = { sim, observer: this.o.engine.observe(sim) };
+    const made = { sim, observer: this.o.engine.observe(sim), anew: '' };
     this.adopt(made, await this.freeId(`w-${cfg.seed}`), { running: true, targetTps: this.targetTps, savedAt: 0, owedMs: 0 }, 'never');
     await this.save(); await this.remember();
   }
@@ -298,12 +299,15 @@ export class WorldHost {
     const known = isWorldId(snap.worldId) ? snap.worldId : null;
     // Never overwrite a stored history with an imported one of the same name.
     const taken = known !== null && (known === this.worldId || (await this.o.storage.load(known).catch(() => [])).length > 0);
-    const id = known && !taken ? known : await this.freeId((known ?? `w-${made.sim.cfg.seed}`).split('-').slice(0, 3).join('-'));
+    const id = known && !taken ? known : await this.freeId(known ?? `w-${made.sim.cfg.seed}`);
     this.adopt(made, id, { ...snap, savedAt: 0 }, 'never');
     await this.save(); await this.remember();
+    if (made.anew) this.tell(`The file's measurements could not be used (${made.anew}), so observation begins anew. The world itself is intact.`);
   }
 
+  /** An unused id, derived from `prefix` (`w-<seed>`, or another world's id). */
   private async freeId(prefix: string): Promise<string> {
+    prefix = prefix.split('-').slice(0, 3).join('-');
     for (let t = Math.floor(this.wall()); ; t++) {
       const id = `${prefix}-${t.toString(36)}`;
       if (id !== this.worldId && (await this.o.storage.load(id).catch(() => [])).length === 0) return id;
@@ -326,8 +330,13 @@ export class WorldHost {
         const snap = await thaw(bytes);
         if (snap.worldId !== id) throw new Error('it belongs to another world');
         const made = this.revive(snap, '');
-        this.adopt(made, id, snap, this.o.catchUp ?? 'ask');
-        return why.length ? `The latest save was damaged (${why[0]}); continued from the previous one.` : '';
+        const notice = why.length ? `The latest save was damaged (${why[0]}); continued from the previous one.` : '';
+        if (!made.anew) { this.adopt(made, id, snap, this.o.catchUp ?? 'ask'); return notice; }
+        // Continuing under the same name would overwrite the record nobody can read at present.
+        const own = await this.freeId(id);
+        this.adopt(made, own, snap, this.o.catchUp ?? 'ask');
+        this.savedKey = ''; await this.save();
+        return `${notice} The measurements stored with ${id} could not be used (${made.anew}), so observation begins anew. The world itself is intact and continues as ${own}; the earlier files are kept.`.trim();
       } catch (e) { why.push(text(e)); }
     }
     throw new Error(why[0] ?? 'nothing is stored under that name');
@@ -335,9 +344,13 @@ export class WorldHost {
   private revive(snap: Snapshot, prefix: string): Living {
     try {
       const sim = this.o.engine.restore(snap.sim);
-      if (!Number.isSafeInteger(sim.tick) || sim.world.terrain.length !== sim.cfg.size ** 2) throw new Error('inconsistent state');
+      if (!Number.isSafeInteger(sim.tick) || !Array.isArray(sim.entities) || !Array.isArray(sim.interventions) || sim.world.terrain.length !== sim.cfg.size ** 2) throw new Error('inconsistent state');
       checkConfig(sim.cfg);
-      return { sim, observer: this.o.engine.observe(sim, snap.observer) };
+      // The world does not depend on what was measured about it.
+      try {
+        if (snap.observer === undefined) throw new Error('they are missing');
+        return { sim, observer: this.o.engine.observe(sim, snap.observer), anew: '' };
+      } catch (e) { return { sim, observer: this.o.engine.observe(sim), anew: text(e) }; }
     } catch (e) { throw new Error(`${prefix}world state is not usable (${text(e)})`); }
   }
 
@@ -368,9 +381,11 @@ export class WorldHost {
   private wall(): number { return (this.o.now ?? Date.now)(); }
   private snapshot(): Snapshot {
     const owedMs = this.dormantSince ? Math.max(0, this.wall() - this.dormantSince) : this.catchup ? (this.catchup.total - this.catchup.done) / BASELINE_TPS * 1000 : 0;
+    let observer: unknown;
+    this.guard(() => { observer = this.observer.serialize(); });
     return {
       format: 1, worldId: this.worldId, savedAt: this.wall(), running: this.running || this.catchup !== null, targetTps: this.targetTps, owedMs,
-      sim: this.sim!.serialize(), observer: this.observer.serialize(),
+      sim: this.sim!.serialize(), observer,
     };
   }
   /** Changes whenever there is something new to store. */
@@ -384,7 +399,13 @@ export class WorldHost {
     const key = this.key();
     if (key === this.savedKey && !this.storageError) return this.saving.then(() => !this.storageError);
     const t0 = performance.now(), id = this.worldId;
-    const snap = this.snapshot(), bytes = freeze(snap);
+    let snap: Snapshot, bytes: Uint8Array;
+    try { snap = this.snapshot(); bytes = freeze(snap); } catch (e) {
+      // A state that cannot be written down must not take the running world with it.
+      this.storageError = `Saving failed: ${text(e)}`; this.nextAutosave = t0 + (this.o.autosaveMs ?? 20_000);
+      this.o.log?.(this.storageError); this.announce();
+      return Promise.resolve(false);
+    }
     const meta: WorldMeta = { worldId: id, seed: this.sim.cfg.seed, tick: this.sim.tick, population: this.population, savedAt: snap.savedAt, extinct: this.population === 0 };
     this.savedKey = key;
     // Capturing stops the world briefly; for a very large one, stretch the interval so that stays under ~5% of the time.

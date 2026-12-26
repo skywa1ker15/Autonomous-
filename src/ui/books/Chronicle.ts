@@ -19,11 +19,12 @@ export class Chronicle {
 
   constructor(ctx: Ctx) {
     this.ctx = ctx;
-    const q = h('input', { type: 'search', placeholder: 'Words, or #number', attrs: { 'aria-label': 'Search the chronicle' }, on: { input: (e) => { this.query = (e.target as HTMLInputElement).value.trim().toLowerCase(); this.shown = PAGE; this.render(); } } });
-    const r = h('input', { type: 'range', attrs: { min: 0, max: 100, value: 0, 'aria-label': 'Least rarity shown' }, on: { input: (e) => { this.rarity = Number((e.target as HTMLInputElement).value) / 100; this.shown = PAGE; this.render(); } } });
+    const q = h('input', { type: 'search', placeholder: 'Words or #12', attrs: { 'aria-label': 'Search the chronicle' }, on: { input: (e) => { this.query = (e.target as HTMLInputElement).value.trim().toLowerCase(); this.shown = PAGE; this.render(); } } });
+    const least = h('output', { class: 'num' }, '0');
+    const r = h('input', { type: 'range', attrs: { min: 0, max: 100, value: 0, 'aria-label': 'Least rarity shown, of 100' }, on: { input: (e) => { const t = e.target as HTMLInputElement; text(least, t.value); t.style.setProperty('--at', `${t.value}%`); this.rarity = Number(t.value) / 100; this.shown = PAGE; this.render(); } } });
     this.more = h('button', { class: 'btn wide', on: { click: () => this.older() } });
     this.el = h('div', { class: 'book' },
-      h('div', { class: 'book-tools' }, h('div', { class: 'field-row' }, q, h('label', { class: 'inline' }, 'Rarer than', r)), this.kinds, this.info),
+      h('div', { class: 'book-tools' }, h('div', { class: 'field-row' }, q, h('label', { class: 'inline' }, 'Rarity from', r, least)), this.kinds, this.info),
       this.ol, this.empty, this.more);
   }
 

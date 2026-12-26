@@ -149,13 +149,25 @@ export class History {
     this.rows.push(row); this.span.push(1);
     if (this.rows.length > ROWS_MAX) this.compact();
   }
+  /** Merges neighbours, finest first, into weighted means until the older rows are half as many: all of the past keeps an even grain, and the latest quarter stays as taken. */
   private compact(): void {
-    const half = (this.rows.length >> 1) & ~1, rows: number[][] = [], span: number[] = [];
-    for (let i = 0; i < half; i += 2) {
-      const a = this.rows[i], b = this.rows[i + 1], x = this.span[i], y = this.span[i + 1];
-      rows.push(b.map((v, k) => (k === 0 ? v : (a[k] * x + v * y) / (x + y)))); span.push(x + y);
+    const old = this.rows.length - (ROWS_MAX >> 2);
+    let grain = Infinity, groups: [number, number][] = [];
+    for (let i = 0; i < old; i++) grain = Math.min(grain, this.span[i]);
+    do {
+      grain *= 2; groups = []; let held = 0;
+      for (let i = 0; i < old; i++) {
+        if (groups.length && held + this.span[i] <= grain) { groups[groups.length - 1][1] = i; held += this.span[i]; } else { groups.push([i, i]); held = this.span[i]; }
+      }
+    } while (groups.length > ROWS_MAX / 2);
+    const rows: number[][] = [], span: number[] = [];
+    for (const [p, q] of groups) {
+      const row = new Array<number>(this.rows[q].length).fill(0); let w = 0;
+      for (let i = p; i <= q; i++) { for (let k = 1; k < row.length; k++) row[k] += this.rows[i][k] * this.span[i]; w += this.span[i]; }
+      for (let k = 1; k < row.length; k++) row[k] /= w;
+      row[0] = this.rows[q][0]; rows.push(row); span.push(w);
     }
-    this.rows = rows.concat(this.rows.slice(half)); this.span = span.concat(this.span.slice(half));
+    this.rows = rows.concat(this.rows.slice(old)); this.span = span.concat(this.span.slice(old));
   }
   since(tick: number): number[][] {
     let lo = 0, hi = this.rows.length;

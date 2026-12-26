@@ -1,6 +1,6 @@
 import type { ChronicleEntry, StatusMsg } from '../host/protocol.ts';
 import { bin, fit, INK, MONO, type Bins } from './charts.ts';
-import { attr, css, h, icon, list, show, text } from './dom.ts';
+import { arrows, attr, css, h, icon, list, show, text } from './dom.ts';
 import { auto, compact, int, niceTicks, num, when, When } from './format.ts';
 import { LAYERS, layerKey, type Layer } from './stats.ts';
 import type { Ctx } from './state.ts';
@@ -73,6 +73,7 @@ export class Strata {
       this.labels.push({ layer, b, v });
       labelCol.append(b);
     }
+    arrows(labelCol);
     this.tip.append(this.tipDate, this.tipVals, this.tipLog);
     this.el = h('section', { class: 'strata glass', attrs: { 'aria-label': 'Time and history' } },
       h('div', { class: 'st-ctl' },
@@ -143,7 +144,7 @@ export class Strata {
       show(b, !!key || layer.id === 'population');
       const n = layer.id === 'population' && frame ? frame.n : key ? stats.last(key) : undefined;
       text(v, n === undefined ? '' : `${compact(n)}${layer.unit}`);
-      attr(b, 'aria-checked', String(layer.id === this.body));
+      attr(b, 'aria-checked', String(layer.id === this.body)); b.tabIndex = layer.id === this.body ? 0 : -1;
     }
   }
 
@@ -178,6 +179,8 @@ export class Strata {
     let hi = -Infinity, lo = Infinity;
     for (let x = 0; x < b.n.length; x++) if (b.n[x]) { xs.push(x + 0.5); ys.push(b.mean[x]); hi = Math.max(hi, b.mean[x]); lo = Math.min(lo, b.mean[x]); }
     if (!xs.length) return;
+    // A sample speaks for the whole stretch before it; the first may stand for years.
+    if (xs[0] > 2) { xs.unshift(0.5); ys.unshift(ys[0]); }
     if (!layer.signed && lo >= 0) lo = 0;
     if (hi <= lo) hi = lo + 1;
     const room = layer.id === 'population' ? 9 : 0; // births stand on the surface and need headroom
@@ -335,7 +338,7 @@ export class Strata {
   private zoom(k: number, about: number): void {
     const { state } = this.ctx, st = state.stats;
     if (st.length < 2) return;
-    const full: [number, number] = [st.ticks[0], st.ticks[st.length - 1]], [a, b] = state.window();
+    const full: [number, number] = [0, st.ticks[st.length - 1]], [a, b] = state.window();
     const wide = Math.max(state.config.ticksPerDay * 2, (b - a) * k);
     if (wide >= full[1] - full[0]) { this.ctx.setRange(null); return; }
     let lo = about - ((about - a) / (b - a)) * wide;

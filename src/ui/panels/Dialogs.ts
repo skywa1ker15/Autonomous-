@@ -13,12 +13,16 @@ const HISTORY: [string, string][] = [
 const WORLD: [string, string][] = [
   ['Drag', 'Turn and tilt'], ['Right drag', 'Move across the land'], ['Wheel', 'Nearer, farther'], ['W A S D', 'Move'], ['Q  E', 'Turn'], ['Click', 'Open whoever, or whatever ground, is there'],
 ];
+const TOUCH: [string, string][] = [
+  ['One finger', 'Turn and tilt'], ['Two fingers', 'Move, zoom and turn'], ['Tap', 'Open whoever, or whatever ground, is there'], ['History', 'Touch to read a moment, slide along it'],
+];
 export class Shortcuts {
   readonly el: HTMLDialogElement;
   constructor() {
     const table = (rows: [string, string][]): HTMLElement => h('dl', { class: 'keys' }, ...rows.map(([k, v]) => h('div', {}, h('dt', {}, ...k.split('  ').map((x) => h('kbd', {}, x))), h('dd', {}, v))));
     this.el = h('dialog', { class: 'modal', attrs: { 'aria-labelledby': 'keys-t' }, on: { click: (e) => { if (e.target === this.el) this.el.close(); } } },
-      h('div', { class: 'modal-in' }, h('header', {}, h('h2', { id: 'keys-t' }, 'Shortcuts'), iconButton('close', 'Close', () => this.el.close())), table(KEYS), h('h3', {}, 'In the world'), table(WORLD), h('h3', {}, 'On the history band'), table(HISTORY)));
+      h('div', { class: 'modal-in' }, h('header', {}, h('h2', { id: 'keys-t' }, 'Shortcuts'), iconButton('close', 'Close', () => this.el.close())),
+        ...(matchMedia('(pointer: coarse)').matches ? [table(TOUCH), h('h3', {}, 'With a keyboard')] : []), table(KEYS), h('h3', {}, 'In the world'), table(WORLD), h('h3', {}, 'On the history band'), table(HISTORY)));
   }
   open(): void { if (!this.el.open) this.el.showModal(); }
 }
@@ -35,7 +39,10 @@ export class Find {
       h('form', { class: 'modal-in', on: { submit: go } }, this.input, this.note, this.hits));
   }
   open(): void { if (this.el.open) return; this.input.value = ''; this.render(); this.el.showModal(); this.input.focus(); }
-  private pick(id: number): void { this.el.close(); this.ctx.select({ kind: 'entity', id }, true); }
+  private pick(id: number): void { this.el.close(); this.ctx.select({ kind: 'entity', id }, true);
+    // Whoever searched wants to read; the panel appears on the next frame.
+    requestAnimationFrame(() => requestAnimationFrame(() => document.querySelector<HTMLElement>('.sheet.right:not([hidden])')?.focus({ preventScroll: true })));
+  }
   private render(): void {
     const f = this.ctx.state.frame, q = /\d+/.exec(this.input.value)?.[0] ?? '';
     const ids: number[] = [];
@@ -134,7 +141,7 @@ export class Notices {
       pop.forEach((v, i) => { if (v > peak) { peak = v; at = i; } if (v > 0) end = -1; else if (end < 0) end = i; });
       const last = state.log.entries.filter((e) => e.kind === 'extinction' && e.text.startsWith('The last individual')).pop();
       const tick = last?.tick ?? (end >= 0 ? st.ticks[end] : -1);
-      text(this.extText, `${tick >= 0 ? `The last individual died in ${when(tick, c)}. ` : ''}${at >= 0 && peak > 0 ? `At most ${int(peak)} were alive at one time, in ${When(st.ticks[at], c).toLowerCase()}. ` : ''}No one can appear here again: life comes only from life. ${num(s.actualTps, 0) !== '0' ? 'Plants, animals and weather go on.' : 'Plants, animals and weather go on if the world is run.'}`);
+      text(this.extText, `${tick >= 0 ? `The last individual died in ${when(tick, c)}. ` : ''}${at >= 0 && peak > 0 && st.covers(at) <= st.covers(st.length - 1) * 1.5 ? `At most ${int(peak)} were alive at one time, in ${When(st.ticks[at], c).toLowerCase()}. ` : ''}No one can appear here again: life comes only from life. ${num(s.actualTps, 0) !== '0' ? 'Plants, animals and weather go on.' : 'Plants, animals and weather go on if the world is run.'}`);
     }
   }
 }

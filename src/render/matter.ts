@@ -100,10 +100,10 @@ void main() {
   vec2 p = aMark.xy;
   vec3 c = vec3(p.x, surfaceY(p) + 0.62, p.y);
   float d = distance(cameraPosition, c), unit = uPx / d;
-  float px = max(0.34 * unit, 2.2 * uDpr);
-  vPlain = 1.0 - smoothstep(7.0 * uDpr, 11.0 * uDpr, px);
+  float px = max(0.24 * unit, 1.5 * uDpr);
+  vPlain = 1.0 - smoothstep(6.0 * uDpr, 9.0 * uDpr, px);
   vQ = position.xy * 1.25; vForm = aMark.z;
-  vA = (0.35 + 0.65 * aMark.w) * (1.0 - haze(c));
+  vA = (0.35 + 0.65 * aMark.w) * (1.0 - haze(c)) * (1.0 - 0.85 * uGroundLens) * (1.0 - 0.6 * uBodyLens);
   vec4 v = projectionMatrix * viewMatrix * vec4(c, 1.0);
   v.xy += position.xy * px * 2.0 / uView * v.w;
   gl_Position = v;
@@ -134,9 +134,10 @@ void main() {
   float w = fwidth(p.x);
   float line = 1.0 - smoothstep(0.055, 0.055 + w * 1.4, d);
   float dot1 = 1.0 - smoothstep(0.55, 0.55 + w * 1.5, abs(p.x) + abs(p.y));
-  float a = mix(line, dot1 * 0.8, vPlain) * vA;
+  // Too far off to be read, a mark is a faint stain on the ground. An old world holds thousands; only the living may look like lights.
+  float a = mix(line * 0.62, dot1 * 0.26, vPlain) * vA;
   if (a < 0.01) discard;
-  gl_FragColor = vec4(uViolet * 1.5, a);
+  gl_FragColor = vec4(uViolet * mix(1.1, 0.7, vPlain), a);
 }
 `;
 

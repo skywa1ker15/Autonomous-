@@ -11,6 +11,7 @@ export interface View {
   setOverlay(o: Overlay, on: boolean): void;
   select(id: number | null): void;
   selectCommunity(index: number | null): void;
+  selectCell(cell: number | null): void;
   focus(t: Target, o?: { follow?: boolean }): void;
   showEvents(list: PlacedEvent[]): void;
   onPick(fn: (t: Target | null) => void): void;

@@ -5,6 +5,11 @@ import { DEFAULT_CONFIG } from '../engine/config.ts';
 import { schedule } from './dom.ts';
 import type { Lens, Overlay, Target } from './view.ts';
 
+/** What the interface holds at most. The world keeps fewer; without a limit a page left open at full speed would grow until it failed. */
+const ROWS_HELD = 6000, ROWS_FINE = 1500, ENTRIES_HELD = 9000;
+/** Never dropped to make room, as in the world's own record. */
+const KEPT = new Set(['first', 'intervention', 'extinction', 'limit', 'extreme']);
+
 /** Column store for measured history. */
 export class Series {
   keys: string[] = [];
@@ -28,7 +33,38 @@ export class Series {
       this.ticks.push(r[0]);
       cols.forEach((c, i) => c.push(r[i + 1]));
     }
+    if (this.ticks.length > ROWS_HELD) this.compact();
     this.version++;
+  }
+  /** Stretch of time sample i stands for: it describes the interval that ends at it. */
+  covers(i: number): number { return this.ticks[i] - (this.ticks[i - 1] ?? 0); }
+  /** Longest stretch any one sample averages over, or 0 while all are as they were taken. */
+  coarsest(): number {
+    const n = this.ticks.length;
+    let most = 0;
+    for (let i = 1; i < n; i++) most = Math.max(most, this.covers(i));
+    most = Math.max(most, this.covers(0));
+    return n > 1 && most > this.covers(n - 1) * 1.5 ? most : 0;
+  }
+  /** Merges neighbours into their time-weighted mean, the finest first, so that all of the past keeps an even grain. The latest stay as taken. */
+  private compact(): void {
+    const n = this.ticks.length, old = n - ROWS_FINE;
+    let grain = Infinity;
+    for (let i = 1; i < old; i++) grain = Math.min(grain, this.covers(i));
+    // each group is [first, last] of the samples that become one
+    let groups: [number, number][] = [];
+    do {
+      grain *= 2; groups = [];
+      for (let i = 0; i < old; i++) {
+        const g = groups[groups.length - 1];
+        if (g && this.ticks[i] - (this.ticks[g[0] - 1] ?? 0) <= grain) g[1] = i; else groups.push([i, i]);
+      }
+    } while (groups.length > ROWS_HELD / 2);
+    for (const [k, c] of this.cols) {
+      const out = groups.map(([p, q]) => { let s = 0, w = 0; for (let i = p; i <= q; i++) { const d = this.covers(i) || 1; s += c[i] * d; w += d; } return s / w; });
+      this.cols.set(k, out.concat(c.slice(old)));
+    }
+    this.ticks = groups.map(([, q]) => this.ticks[q]).concat(this.ticks.slice(old));
   }
   get length(): number { return this.ticks.length; }
   col(k: string): number[] | undefined { return this.cols.get(k); }
@@ -59,8 +95,16 @@ export class Log {
     const fresh = list.filter((e) => !this.ids.has(e.id));
     for (const e of fresh) this.ids.add(e.id);
     if (fresh.length) this.entries = [...this.entries, ...fresh].sort((a, b) => a.id - b.id);
+    if (this.entries.length > ENTRIES_HELD) this.prune();
     if (backfill || !this.version) { this.more = more; this.loading = false; }
     this.version++;
+  }
+  /** Drops the least rare from the older half, as the observer does. */
+  private prune(): void {
+    const old = this.entries.slice(0, this.entries.length >> 1), loose = old.filter((e) => !KEPT.has(e.kind)), over = this.entries.length - ENTRIES_HELD + ENTRIES_HELD / 10;
+    const gone = new Set((loose.length > over ? loose : old).sort((a, b) => a.weight - b.weight || a.id - b.id).slice(0, over).map((e) => e.id));
+    this.entries = this.entries.filter((e) => !gone.has(e.id));
+    for (const id of gone) this.ids.delete(id);
   }
 }
 
@@ -114,7 +158,7 @@ export class State {
   window(): [number, number] {
     const t = this.stats.ticks;
     // Ends at the last sample, not the present tick, so what is drawn and what is pointed at agree between samples.
-    return this.range ?? (t.length > 1 ? [t[0], t[t.length - 1]] : [0, Math.max(this.tick, 1)]);
+    return this.range ?? (t.length > 1 ? [0, t[t.length - 1]] : [0, Math.max(this.tick, 1)]);
   }
   population(): number { return this.frame?.n ?? this.stats.last('population') ?? 0; }
 

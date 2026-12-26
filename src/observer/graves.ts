@@ -58,6 +58,7 @@ export class Graves {
     const s = this.slot.get(parent);
     if (s !== undefined && !this.kids[s].includes(child)) this.kids[s].push(child);
   }
+  childrenOf(id: number): number { const s = this.slot.get(id); return s === undefined ? 0 : this.kids[s].length; }
   get(id: number): Grave | null {
     const s = this.slot.get(id);
     if (s === undefined) return null;

@@ -68,11 +68,14 @@ function affinityOf(L: ChemLaws, a: Float32Array, b: Float32Array, p: number): n
   return s;
 }
 
+/** Heat available from a fire already burning in the cell, on the scale of the FUEL property. */
+export const OPEN_FIRE = 0.6;
+
 /** Writes the product of a and b into `out`; false when nothing happens. Symmetric in a and b. */
-export function react(L: ChemLaws, a: Float32Array, b: Float32Array, p: number, out: Float32Array): boolean {
+export function react(L: ChemLaws, a: Float32Array, b: Float32Array, p: number, out: Float32Array, fire = 0): boolean {
   const hi = (i: number): number => Math.max(a[i], b[i]), lo = (i: number): number => Math.min(a[i], b[i]), mean = (i: number): number => (a[i] + b[i]) * 0.5;
   // Preconditions are physical: glue or fibre to bind with, something that burns to heat with.
-  const grip = hi(P.ADHESION) + 0.6 * hi(P.TOUGHNESS), burn = hi(P.FUEL);
+  const grip = hi(P.ADHESION) + 0.6 * hi(P.TOUGHNESS), own = hi(P.FUEL), burn = own < 0.28 ? Math.max(own, fire) : own;
   if (p === PROCESS.BIND && grip < 0.42) return false;
   if (p === PROCESS.HEAT && burn < 0.28) return false;
   if (affinityOf(L, a, b, p) < L.inert[p]) return false;

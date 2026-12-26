@@ -13,10 +13,10 @@ import {
   type DecisionRecord, type Entity, type EventSink, type ISim, type Intervention, type Recipe,
 } from './types.ts';
 import { World } from './world/World.ts';
-import { BODY_N, C, CO, FEAT_N, G_CARE, HEAD_N, S, express, founderGenome, likeness, recombine } from './mind/genome.ts';
+import { BODY_N, C, CO, FEAT_N, G_CARE, G_HEAD, HEAD_N, S, express, founderGenome, likeness, recombine } from './mind/genome.ts';
 import { MATURITY_YEARS, addInv, bestHeld, capacity, growth, held, massOf, removeInv, strengthOf, wornInsulation } from './mind/body.ts';
 import { appraise, belief, consolidate, distort, fade, insert, notePlace, remember, STORY_MAX } from './mind/memory.ts';
-import { OptionSet, buildOptions, contribution, eatExpectation, evaluate, perceiveState, valueToward, worstDrive, worthOf, type Scene } from './mind/options.ts';
+import { MIN_COMBINE, MIN_SWAP, OptionSet, buildOptions, contribution, eatExpectation, evaluate, perceiveState, sightOf, valueToward, worstDrive, worthOf, type Scene } from './mind/options.ts';
 import { choose, learnFrom, learnRecipe, maybeInvent, reconsider, standing, watch } from './mind/learn.ts';
 import { LEX_MAX, associate, bestForm, fadeLexicon, inhibit, inventForm, mishear, readForm } from './social/language.ts';
 import { fadeRelations, feel, relation } from './social/relations.ts';
@@ -44,8 +44,8 @@ export class Sim implements ISim {
   interventions: { tick: number; what: Intervention }[] = [];
   decisionsMade = 0;
   strains = new Map<number, Strain>();
-  /** matter leaving the world through bodies and craft, for conservation accounting */
-  flows = { eaten: 0, lost: 0, bodies: 0 };
+  /** matter leaving the world: food not turned into body, and waste of craft, decay in hand and fire */
+  flows = { eaten: 0, lost: 0 };
   sink: EventSink | null = null;
 
   private rng: Rng;
@@ -96,7 +96,7 @@ export class Sim implements ISim {
       const g = founderGenome(rng, cfg, shift[s]);
       const e = this.embody(g, cell, 0, [-1, -1]);
       e.born = -Math.floor(rng.range(MATURITY_YEARS * 0.7, MATURITY_YEARS + 3) * this.year);
-      e.energy = rng.range(0.6, 1); e.water = rng.range(0.6, 1); e.libido = rng.next() * 0.5;
+      e.mass = this.fullMass(e); e.energy = rng.range(0.6, 1); e.water = rng.range(0.6, 1); e.libido = rng.next() * 0.5;
       this.entities.push(e); this.byId.set(e.id, e);
     }
   }
@@ -110,10 +110,13 @@ export class Sim implements ISim {
       percept: { tick: this.tick, concepts: [], others: [] }, recent: [], long: [], stories: [], places: [], rel: new Map(), mats: new Map(),
       recipes: [], practices: [], lexC: new Int32Array(LEX_MAX), lexF: new Uint16Array(LEX_MAX), lexW: new Float32Array(LEX_MAX), lexN: 0,
       heard: null, enacting: null, act: ACT.REST, actMat: -1, actOther: -1, actCell: cell, busyUntil: this.tick, walking: 0, heeding: -1,
-      harm: { cause: CAUSE.STARVATION, by: -1 }, shown: 0, trace: [], lastPhi: new Float32Array(FEAT_N), lastAct: -1, lastQ: 0, lastStanding: 0, pendingReward: 0,
+      harm: { cause: CAUSE.STARVATION, by: -1 }, shown: 0, shownAct: ACT.REST, shownMat: -1, shownRecipe: null, shownPractice: -1, using: null, mass: 0, trace: [], lastPhi: new Float32Array(FEAT_N), lastAct: -1, lastQ: 0, lastStanding: 0, pendingReward: 0,
       decisions: [], tally: new Float32Array(ACT_COUNT), skill: new Float32Array(ACT_COUNT),
     };
   }
+
+  /** Matter in a well-grown body of this build and age, in units. */
+  private fullMass(e: Entity): number { return 6 * e.pheno.size * growth(e, this.tick, this.cfg); }
 
   /* ───────────── time ───────────── */
 
@@ -121,10 +124,10 @@ export class Sim implements ISim {
     this.world.step(this.tick);
     const list = this.entities, n = list.length;
     this.index();
-    // Who acts first rotates pseudo-randomly, so low ids gain no standing advantage.
-    const start = n ? hash32(this.tick, this.cfg.seed) % n : 0;
+    // A random start and a random direction each tick: any two bodies are equally likely to go first.
+    const h = hash32(this.tick, this.cfg.seed), start = n ? (h >>> 1) % n : 0, back = (h & 1) === 1;
     for (let k = 0; k < n; k++) {
-      const e = list[(start + k) % n];
+      const e = list[back ? (start + n - k) % n : (start + k) % n];
       if (e.health <= 0) continue;
       this.live(e);
       if (e.health <= 0) continue;
@@ -141,19 +144,23 @@ export class Sim implements ISim {
     this.touched.length = 0;
     const list = this.entities;
     if (this.nextIn.length < list.length) this.nextIn = new Int32Array(list.length * 2);
-    for (let i = list.length - 1; i >= 0; i--) {
-      const c = list[i].cell; if (this.head[c] < 0) this.touched.push(c);
+    // Order within a cell is reshuffled every tick (random start and direction), so nobody is habitually noticed first.
+    const n = list.length, h = hash32(this.tick, this.cfg.seed, 77), start = n ? (h >>> 1) % n : 0, back = (h & 1) === 1;
+    for (let k = 0; k < n; k++) {
+      const i = back ? (start + n - k) % n : (start + k) % n, c = list[i].cell; if (this.head[c] < 0) this.touched.push(c);
       this.nextIn[i] = this.head[c]; this.head[c] = i;
     }
   }
   /** Neighbours as of the start of the tick (those who have since moved are found where they were last seen). */
   private near(cell: number, radius: number, out: Int32Array, except: number): number {
     const size = this.cfg.size, cx = cell % size, cy = Math.floor(cell / size); let n = 0;
-    for (let r = 0; r <= radius; r++) for (let dy = -r; dy <= r; dy++) {
-      const y = cy + dy; if (y < 0 || y >= size) continue;
-      const edge = dy === -r || dy === r;
-      for (let dx = -r; dx <= r; dx += edge ? 1 : Math.max(1, 2 * r)) {
-        const x = cx + dx; if (x < 0 || x >= size) continue;
+    for (let r = 0; r <= radius; r++) {
+      // Each ring is walked from a different place every time, so no compass direction is favoured when attention runs out.
+      const ring = r ? 8 * r : 1, from = r ? hash32(this.tick, cell, r) % ring : 0;
+      for (let k = 0; k < ring; k++) {
+        const j = (from + k) % ring, side = r ? (j / (2 * r)) | 0 : 0, t = r ? j % (2 * r) : 0;
+        const x = cx + (side === 0 ? t - r : side === 1 ? r : side === 2 ? r - t : -r), y = cy + (side === 0 ? -r : side === 1 ? t - r : side === 2 ? r : r - t);
+        if (x < 0 || y < 0 || x >= size || y >= size) continue;
         for (let i = this.head[y * size + x]; i >= 0; i = this.nextIn[i]) {
           const e = this.entities[i];
           if (e.id !== except && e.health > 0) { out[n++] = e.id; if (n >= out.length) return n; }
@@ -228,7 +235,7 @@ export class Sim implements ISim {
     const s = this.strains.get(e.strain); if (!s) { e.strain = -1; return; }
     e.strainLoad += 0.004 * (0.6 + 0.8 * e.pheno.immunity);
     this.hurt(e, 0.0042 * s.virulence * Math.min(1, e.strainLoad * 2) * (1.2 - e.pheno.immunity), CAUSE.DISEASE);
-    e.energy -= 0.0008 * s.virulence;
+    e.energy = Math.max(0, e.energy - 0.0008 * s.virulence);
     if (e.strainLoad >= 1) { e.immuneTo.push(s.antigen); if (e.immuneTo.length > 10) e.immuneTo.shift(); e.strain = -1; e.strainLoad = 0; }
   }
   private expose(e: Entity, s: Strain, from: number, dose: number): void {
@@ -262,13 +269,15 @@ export class Sim implements ISim {
 
   private gestate(e: Entity): void {
     const g = e.gestating!;
-    const feed = Math.min(0.0011, e.energy * 0.01); e.energy -= feed; g.energy += feed;
+    const feed = Math.max(0, Math.min(0.0011, e.energy * 0.01)); e.energy -= feed; g.energy += feed;
     if (this.tick < g.until) return;
     e.gestating = null;
     if (g.energy < 0.12) return; // not enough was available to carry it through
     const p = this.byId.get(g.other);
     const child = this.embody(g.genome, e.cell, Math.max(e.generation, p?.generation ?? 0) + 1, [e.id, g.other]);
-    child.energy = clamp01(0.25 + g.energy * 1.2);
+    child.energy = clamp01(g.energy * 1.6);
+    // The newborn's matter is the carrier's own, to be made good by eating.
+    child.mass = Math.min(this.fullMass(child), e.mass * 0.4); e.mass -= child.mass;
     e.energy = Math.max(0, e.energy - 0.08); e.fatigue = clamp01(e.fatigue + 0.3);
     this.entities.push(child); this.byId.set(child.id, child);
     e.children.push(child.id); p?.children.push(child.id);
@@ -282,8 +291,7 @@ export class Sim implements ISim {
       dead = true;
       const w = this.world;
       for (const s of e.inv) w.addPile(e.cell, s.mat, s.qty, -1, this.tick);
-      const body = 6 * e.pheno.size * growth(e, this.tick, this.cfg);
-      w.addPile(e.cell, w.remainsMat, body, -1, this.tick); this.flows.bodies += body;
+      w.addPile(e.cell, w.remainsMat, e.mass, -1, this.tick);
       this.byId.delete(e.id);
       const c = e.harm;
       this.sink?.(ev(EV.DEATH, this.tick, e.id, c.cause === CAUSE.VIOLENCE ? c.by : -1, e.cell, { m: c.cause, q: this.tick - e.born }));
@@ -335,6 +343,7 @@ export class Sim implements ISim {
     const reward = first ? 0 : clamp(e.pendingReward + 4 * (stand - e.lastStanding) + 0.02 * stand, -2, 2);
     this.verifyHearsay(e);
     if (e.goal) e.goal.reward += reward;
+    if (!first) this.credit(e, reward); // before looking round again: it concerns those present when the act was chosen
     reconsider(e, w, t, rng);
     buildOptions(e, this.scene, o);
     evaluate(e, o);
@@ -342,13 +351,12 @@ export class Sim implements ISim {
 
     if (!first) {
       const delta = learnFrom(e, reward, o.q[i]);
-      e.shown = clamp(reward, -1, 1);
+      e.shown = clamp(reward, -1, 1); e.shownAct = e.lastAct; e.shownMat = e.actMat; e.shownRecipe = e.using; e.shownPractice = -1; e.using = null;
       const con = e.actMat >= 0 ? concept(CK.MATERIAL, e.actMat) : e.actOther >= 0 ? concept(CK.ENTITY, e.actOther) : concept(CK.ACT, e.lastAct);
-      if (Math.abs(reward) > 0.03) remember(e, t, e.lastAct, con, e.actOther, e.cell, reward, 0);
+      if (Math.abs(reward) > 0.03) remember(e, t, e.lastAct, con, e.actOther, e.cell, reward, reward - delta, e.id);
       if (Math.abs(reward) > 0.12) notePlace(e, e.cell, con, clamp(reward, -1, 1), t, -1, 1);
       const d = e.decisions[e.decisions.length - 1]; if (d) d.reward = reward;
       maybeInvent(e, delta, t, rng, () => this.nextPractice++, this.sink);
-      this.credit(e, reward);
     }
     /* what others nearby are visibly doing */
     const ob = e.percept.others;
@@ -391,15 +399,15 @@ export class Sim implements ISim {
   }
 
   private advancePractice(e: Entity, o: OptionSet, i: number, reward: number): void {
+    // `reward` belongs to the step taken last time, so a practice is judged one decision after its final step.
     if (e.enacting) {
-      e.enacting.gain += reward;
-      const pr = e.practices.find(p => p.id === e.enacting!.id);
-      if (!pr || o.practice[i] !== pr.id) { if (pr) pr.value += (clamp(e.enacting.gain, -1, 1) - pr.value) * 0.1; e.enacting = null; }
-      else if (++e.enacting.step >= pr.steps.length) { pr.uses++; pr.value += (clamp(e.enacting.gain, -1, 1) - pr.value) * 0.25; e.enacting = null; }
-    } else if (o.practice[i] >= 0) {
-      const pr = e.practices.find(p => p.id === o.practice[i]);
-      if (pr && pr.steps.length > 1) e.enacting = { id: pr.id, step: 1, gain: 0 };
+      const run = e.enacting, pr = e.practices.find(p => p.id === run.id); run.gain += reward;
+      if (!pr) e.enacting = null;
+      else if (run.step >= pr.steps.length) { pr.uses++; pr.value += (clamp(run.gain, -1, 1) - pr.value) * 0.25; e.shownPractice = pr.id; e.enacting = null; }
+      else if (o.practice[i] !== pr.id) { pr.value += (clamp(run.gain, -1, 1) - pr.value) * 0.1; e.enacting = null; }
+      else run.step++;
     }
+    if (!e.enacting && o.practice[i] >= 0) e.enacting = { id: o.practice[i], step: 1, gain: 0 };
     e.trace.push({ act: o.act[i], mat: o.mat[i] }); if (e.trace.length > 5) e.trace.shift();
   }
 
@@ -411,7 +419,7 @@ export class Sim implements ISim {
     for (let k = 0; k < n; k++) {
       const x = this.byId.get(this.nearBuf[k])!;
       const l = likeness(e.pheno, x.pheno); if (l > 0) { kin += l * 0.5 * (x.health + x.energy); kn++; }
-      if (k < 5) { const r = relation(e, x.id, this.tick); r.familiarity += 0.02 * (1 - r.familiarity); r.last = this.tick; }
+      if (k < 5) { const r = relation(e, x.id, this.tick); r.familiarity += 0.02 * (1 - r.familiarity); r.last = this.tick; r.seen = x.cell; }
       if (s && this.within(e, x, 1)) this.expose(x, s, e.id, 0.35);
     }
     e.kinLevel += ((kn ? kin / kn : 0) - e.kinLevel) * 0.3;
@@ -428,7 +436,7 @@ export class Sim implements ISim {
     }
     const mk = w.marks.get(e.cell);
     if (mk && mk.author !== e.id && rng.chance(0.3)) {
-      this.context(e.cell, null);
+      this.context(e, e.cell, null, -1);
       const got = this.interpret(e, mk.form, mk.author, e.cell, 0);
       this.sink?.(ev(EV.READ, this.tick, e.id, mk.author, e.cell, { n: mk.form, m: got }));
     }
@@ -471,7 +479,7 @@ export class Sim implements ISim {
     // "Heeding" is only claimed when the signal itself raised the value of this act, not when it merely coincided.
     if (o.heeds[i] >= 0 && o.heeds[i] !== e.id && contribution(e, o, i, C.SIGNALLED) > 0.02) {
       const r = relation(e, o.heeds[i], t); r.heeded++; e.heeding = o.heeds[i];
-      this.sink?.(ev(EV.HEED, t, e.id, o.heeds[i], e.cell, { m: e.heard?.concept ?? -1, n: a }));
+      this.sink?.(ev(EV.HEED, t, e.id, o.heeds[i], e.cell, { m: o.about[i], n: a }));
     }
     const x = e.actOther >= 0 ? this.byId.get(e.actOther) : undefined;
     const reach = x && x.health > 0 && this.within(e, x, 1);
@@ -485,18 +493,19 @@ export class Sim implements ISim {
       case ACT.TAKE: this.take(e, o.aux[i] === 1); break;
       case ACT.PUT: {
         const q = removeInv(e, e.actMat, Math.max(1, held(e, e.actMat) * rng.next()));
-        if (q > 0) { const was = w.piles.get(e.cell)?.depositor ?? -1; w.addPile(e.cell, e.actMat, q, e.id, t); this.sink?.(ev(EV.PUT, t, e.id, was, e.cell, { m: e.actMat, q })); }
+        if (q > 0) { const was = w.piles.get(e.cell)?.depositor ?? -1; w.addPile(e.cell, e.actMat, q, e.id, t); this.noteMatter(e, e.actMat); this.sink?.(ev(EV.PUT, t, e.id, was, e.cell, { m: e.actMat, q })); }
         break;
       }
       case ACT.AFFIX: {
         const q = removeInv(e, e.actMat, 1 + rng.next());
-        if (q > 0) { const was = w.structures.get(e.cell)?.maker ?? -1; w.affix(e.cell, e.actMat, q, e.id, t); this.sink?.(ev(EV.AFFIX, t, e.id, was, e.cell, { m: e.actMat, q })); }
+        if (q > 0) { const was = w.structures.get(e.cell)?.maker ?? -1; w.affix(e.cell, e.actMat, q, e.id, t); this.noteMatter(e, e.actMat); this.sink?.(ev(EV.AFFIX, t, e.id, was, e.cell, { m: e.actMat, q })); }
         break;
       }
       case ACT.COMBINE: this.combine(e, e.actMat, o.mat2[i], o.aux[i]); break;
       case ACT.IGNITE: {
-        const f = w.materials[e.actMat].props[P.FUEL], q = removeInv(e, e.actMat, 1); this.flows.lost += q;
-        if (q > 0.2) { const cold = 1 - e.warmth; w.ignite(e.cell, f * q); if (cold > 0.2) appraise(belief(e, e.actMat), cold * f); }
+        const f = w.materials[e.actMat].props[P.FUEL], q = removeInv(e, e.actMat, 1), cold = 1 - e.warmth;
+        if (w.ignite(e.cell, f * q)) { this.flows.lost += q; if (cold > 0.2) appraise(belief(e, e.actMat), cold * f); }
+        else addInv(e, e.actMat, q); // it did not take
         break;
       }
       case ACT.SIGNAL: this.signal(e, o.aux[i], o.cell[i], o.mat2[i]); break;
@@ -525,8 +534,12 @@ export class Sim implements ISim {
     if (kind === 100) this.spillover(e, 0.0001);
     if (tm >= 0 && tp > 0.2 && q > 0) appraise(belief(e, tm), 0.7 * tp);
     if (q > 0 && !e.mats.has(e.actMat)) this.novel(e, 0.3);
-    if (q > 0) { belief(e, e.actMat); notePlace(e, e.cell, concept(CK.MATERIAL, e.actMat), clamp(eatExpectation(e, w, e.actMat) + worthOf(e, e.actMat) + 0.05, -1, 1), this.tick, -1, 1); }
+    if (q > 0) { belief(e, e.actMat); this.noteMatter(e, e.actMat); }
     else for (const p of e.places) if (p.cell === e.cell && p.concept === concept(CK.MATERIAL, e.actMat)) p.confidence *= 0.3;
+  }
+  /** Where some matter is, and how good that is. */
+  private noteMatter(e: Entity, mat: number): void {
+    notePlace(e, e.cell, concept(CK.MATERIAL, mat), clamp(eatExpectation(e, this.world, mat) + worthOf(e, mat) + 0.05, -1, 1), this.tick, -1, 1);
   }
   private novel(e: Entity, size: number): void {
     e.pendingReward += e.genome[G_CARE + DRIVE.NOVELTY] * size * 0.5;
@@ -535,8 +548,9 @@ export class Sim implements ISim {
 
   private ingest(e: Entity, mat: number, grow: number): void {
     const w = this.world, p = w.materials[mat].props, q = removeInv(e, mat, 1); if (q <= 0) return;
-    this.flows.eaten += q;
-    const need = 1 - e.energy, gain = p[P.NUTRITION] * q * 0.8 / (e.pheno.size * (0.4 + 0.6 * grow));
+    // Part of a meal becomes body while there is growing or mending to do; that part gives no energy.
+    const built = Math.min(q * 0.35, Math.max(0, this.fullMass(e) - e.mass)); e.mass += built; this.flows.eaten += q - built;
+    const need = 1 - e.energy, gain = p[P.NUTRITION] * (q - built) * 0.8 / (e.pheno.size * (0.4 + 0.6 * grow));
     e.energy = clamp01(e.energy + gain); e.water = clamp01(e.water + 0.04 * q);
     const tox = Math.max(0, p[P.TOXICITY] - 0.12), dose = tox * tox * q * 0.45;
     if (dose > 0.002) this.hurt(e, dose, CAUSE.POISON);
@@ -567,13 +581,14 @@ export class Sim implements ISim {
 
   private combine(e: Entity, a: number, b: number, process: number): void {
     const w = this.world, t = this.tick;
-    if (held(e, a) < (a === b ? 0.5 : 0.25)) return;
-    const fromPile = a !== b && held(e, b) < 0.25;
+    if (held(e, a) < (a === b ? 2 : 1) * MIN_COMBINE) return;
+    const fromPile = a !== b && held(e, b) < MIN_COMBINE;
     const qa = removeInv(e, a, 0.5);
     const qb = fromPile ? w.takePile(e.cell, b, 0.5) : removeInv(e, b, 0.5);
     if (qb < 0.1) { addInv(e, a, qa); if (qb > 0) addInv(e, b, qb); return; }
-    const out = w.combine(a, b, process, e.id, t);
+    const out = w.combine(a, b, process, e.id, t, w.fire[e.cell] > 0);
     const lo = Math.min(a, b), hi = Math.max(a, b);
+    e.using = { a: lo, b: hi, process };
     if (out < 0) { addInv(e, a, qa * 0.85); addInv(e, b, qb * 0.85); this.flows.lost += (qa + qb) * 0.15; }
     else {
       const eff = Math.min(1, 0.65 + 0.35 * e.skill[ACT.COMBINE] + 0.1 * this.rng.next()); addInv(e, out, (qa + qb) * eff); this.flows.lost += (qa + qb) * (1 - eff);
@@ -592,18 +607,19 @@ export class Sim implements ISim {
     addInv(x, mat, q);
     const r = relation(x, e.id, this.tick), s = relation(e, x.id, this.tick);
     feel(r, felt * 0.5, this.tick); r.balance -= q; s.balance += q;
-    remember(x, this.tick, ACT.GIVE, concept(CK.MATERIAL, mat), e.id, x.cell, felt, 0);
+    remember(x, this.tick, ACT.GIVE, concept(CK.MATERIAL, mat), e.id, x.cell, felt, 0, e.id);
     this.sink?.(ev(EV.GIVE, this.tick, e.id, x.id, e.cell, { m: mat, q }));
   }
 
   private swap(e: Entity, x: Entity, want: number): void {
-    const mat = e.actMat, q = Math.min(held(e, mat), 1), q2 = Math.min(held(x, want), 1); if (q < 0.2 || q2 < 0.2) return;
+    const mat = e.actMat, q = Math.min(held(e, mat), 1), q2 = Math.min(held(x, want), 1); if (q < MIN_SWAP || q2 < MIN_SWAP) return;
     const gx = this.regard(x, mat) * q - this.regard(x, want) * q2, ge = this.regard(e, want) * q2 - this.regard(e, mat) * q;
-    const inclination = valueToward(x, ACT.SWAP, e, this.scene, this.opt2, 0, gx);
+    // The one asked weighs the offer and the asker; its general reluctance to start such things does not enter.
+    const start = ACT.SWAP * FEAT_N + S.BIAS, inclination = valueToward(x, ACT.SWAP, e, this.scene, this.opt2, 0, gx) - x.genome[G_HEAD + start] - x.learned[start];
     const facts = { m: mat, q, m2: want, q2 };
     if (!this.rng.chance(sigmoid((gx + 0.5 * inclination) / (0.5 * x.pheno.temperature)))) { this.sink?.(ev(EV.SWAP_REFUSED, this.tick, e.id, x.id, e.cell, facts)); return; }
     const worthGiven = this.regard(e, want), worthGivenX = this.regard(x, mat);
-    removeInv(e, mat, q); removeInv(x, want, q2); addInv(e, want, q2); addInv(x, mat, q);
+    const out = removeInv(e, mat, q), back = removeInv(x, want, q2); addInv(e, want, back); addInv(x, mat, out);
     // What a thing could be exchanged for becomes part of what it is worth.
     const be = belief(e, mat), bx = belief(x, want); appraise(be, worthGiven); be.swapped++; appraise(bx, worthGivenX); bx.swapped++;
     feel(relation(x, e.id, this.tick), gx * 0.4, this.tick); feel(relation(e, x.id, this.tick), ge * 0.4, this.tick);
@@ -617,7 +633,7 @@ export class Sim implements ISim {
     const loss = Math.max(0, this.regard(x, mat)) * Math.min(1, q);
     const r = relation(x, e.id, this.tick); feel(r, -0.08 - loss * 0.5, this.tick); r.harmed++;
     addInv(e, mat, q); if (q > 0) belief(e, mat);
-    remember(x, this.tick, ACT.SEIZE, concept(CK.ENTITY, e.id), e.id, x.cell, -0.1 - loss, 0);
+    remember(x, this.tick, ACT.SEIZE, concept(CK.ENTITY, e.id), e.id, x.cell, -0.1 - loss, 0, e.id);
     this.interrupt(x);
     this.sink?.(ev(EV.SEIZE, this.tick, e.id, x.id, e.cell, { m: mat, q }));
   }
@@ -632,7 +648,7 @@ export class Sim implements ISim {
     this.hurt(e, this.rng.next() * 0.2 * strengthOf(x, this.tick, this.cfg) * (1 + 1.6 * guard) / (e.pheno.size * growth(e, this.tick, this.cfg)), CAUSE.VIOLENCE, x.id);
     if (wm >= 0 && wp > 0.2) appraise(belief(e, wm), 0.4 * wp);
     const r = relation(x, e.id, this.tick); feel(r, -0.15 - dmg, this.tick); r.harmed++;
-    remember(x, this.tick, ACT.STRIKE, concept(CK.ENTITY, e.id), e.id, x.cell, -0.2 - dmg, 0);
+    remember(x, this.tick, ACT.STRIKE, concept(CK.ENTITY, e.id), e.id, x.cell, -0.2 - dmg, 0, e.id);
     this.interrupt(x);
     this.sink?.(ev(EV.STRIKE, this.tick, e.id, x.id, e.cell, { q: dmg }));
     /* onlookers' feelings follow their feelings about the one struck */
@@ -676,20 +692,29 @@ export class Sim implements ISim {
     return f;
   }
 
-  /** Everything an onlooker could take a symbol to be about, given the place indicated and the one making it. */
-  private context(cell: number, speaker: Entity | null): void {
-    const c = this.ctx, w = this.world; c.length = 0;
-    let bk = -1, bv = 0.4; for (let k = 0; k < w.flora.length; k++) if (w.flora[k][cell] > bv) { bv = w.flora[k][cell]; bk = k; }
-    if (bk >= 0) c.push(concept(CK.MATERIAL, w.floraMat[bk]));
-    if (w.prey[cell] > 0.2) c.push(concept(CK.MATERIAL, w.preyMat));
-    for (let k = 0; k < w.minerals.length; k++) if (w.minerals[k][cell] > 0.2) { c.push(concept(CK.MATERIAL, w.mineralMat[k])); break; }
-    if (w.fresh[cell]) c.push(concept(CK.PLACE, 0));
-    const pl = w.piles.get(cell); if (pl && pl.stacks.length) { const m = concept(CK.MATERIAL, pl.stacks[0].mat); if (!c.includes(m)) c.push(m); }
-    const h = this.head[cell]; if (h >= 0 && this.entities[h] !== speaker && this.entities[h].health > 0) c.push(concept(CK.ENTITY, this.entities[h].id));
-    if (speaker) {
+  /**
+   * Everything this hearer could take a symbol to be about: what it can itself make out at the place indicated,
+   * and what it can see of the one signalling. A place beyond its sight contributes nothing.
+   */
+  private context(x: Entity, cell: number, speaker: Entity | null, lastAct: number): void {
+    const c = this.ctx, w = this.world, size = this.cfg.size, sight = sightOf(x, w); c.length = 0;
+    const far = (a: number): number => Math.max(Math.abs((a % size) - (x.cell % size)), Math.abs(Math.floor(a / size) - Math.floor(x.cell / size)));
+    if (far(cell) <= sight) {
+      let bk = -1, bv = 0.4; for (let k = 0; k < w.flora.length; k++) if (w.flora[k][cell] > bv) { bv = w.flora[k][cell]; bk = k; }
+      if (bk >= 0) c.push(concept(CK.MATERIAL, w.floraMat[bk]));
+      if (w.prey[cell] > 0.2) c.push(concept(CK.MATERIAL, w.preyMat));
+      let ore = -1, ores = 0; for (let k = 0; k < w.minerals.length; k++) if (w.minerals[k][cell] > 0.2 && this.rng.int(++ores) === 0) ore = k;
+      if (ore >= 0) c.push(concept(CK.MATERIAL, w.mineralMat[ore]));
+      if (w.fresh[cell]) c.push(concept(CK.PLACE, 0));
+      const pl = w.piles.get(cell); if (pl && pl.stacks.length) { const m = concept(CK.MATERIAL, pl.stacks[0].mat); if (!c.includes(m)) c.push(m); }
+      let who = -1, some = 0;
+      for (let i = this.head[cell]; i >= 0; i = this.nextIn[i]) { const o = this.entities[i]; if (o !== speaker && o !== x && o.health > 0 && this.rng.int(++some) === 0) who = o.id; }
+      if (who >= 0) c.push(concept(CK.ENTITY, who));
+    }
+    if (speaker && far(speaker.cell) <= sight) {
       const d = worstDrive(speaker), lv = [1 - speaker.energy, 1 - speaker.water, 1 - speaker.warmth, speaker.fatigue, 1 - speaker.health][d];
       if (lv > 0.5) c.push(concept(CK.DRIVE, d));
-      const last = speaker.trace.length > 1 ? speaker.trace[speaker.trace.length - 2].act : -1; if (last >= 0 && last !== ACT.SIGNAL) c.push(concept(CK.ACT, last));
+      if (lastAct >= 0 && lastAct !== ACT.SIGNAL) c.push(concept(CK.ACT, lastAct));
       if (speaker.inv.length) { const m = concept(CK.MATERIAL, speaker.inv[speaker.inv.length - 1].mat); if (!c.includes(m)) c.push(m); }
     }
   }
@@ -711,13 +736,14 @@ export class Sim implements ISim {
     const t = this.tick, rng = this.rng, size = this.cfg.size, form = this.utter(e, con);
     const buf = this.nearBuf, n = Math.min(10, this.near(e.cell, 5, buf, e.id)); // capped audience
     const listeners = Array.from(buf.subarray(0, n));
-    this.context(cell, e);
     /* A told episode rides along when the topic matches something remembered. */
     const pool = e.stories.length && rng.chance(0.4) ? e.stories : e.long;
     const tale = pool.length ? pool.find(p => p.concept === con) : undefined;
+    const told = e.trace.length > 1 ? e.trace[e.trace.length - 2].act : -1;
     this.sink?.(ev(EV.SIGNAL, t, e.id, -1, e.cell, { m: con, n: form, q: n }));
     for (const id of listeners) {
       const x = this.byId.get(id); if (!x || x.health <= 0) continue;
+      this.context(x, cell, e, told);
       const got = this.interpret(x, mishear(form, 0.03, rng), e.id, cell, good); if (got < 0) continue;
       const r = relation(x, e.id, t), gk = conceptKind(got), gr = conceptRef(got);
       if (gk === CK.MATERIAL || gk === CK.PLACE || gk === CK.BAD) notePlace(x, cell, got, good * 0.5, t, e.id, 0.3 + 0.5 * r.trust);
@@ -754,7 +780,7 @@ export class Sim implements ISim {
 
   serialize(): Record<string, unknown> {
     return {
-      v: 1, cfg: { ...this.cfg }, tick: this.tick, nextId: this.nextId, nextPractice: this.nextPractice, nextStrain: this.nextStrain,
+      v: 2, cfg: { ...this.cfg }, tick: this.tick, nextId: this.nextId, nextPractice: this.nextPractice, nextStrain: this.nextStrain,
       decisionsMade: this.decisionsMade, capLogged: this.capLogged, rng: this.rng.getState(), flows: { ...this.flows },
       interventions: this.interventions, strains: this.strains, world: this.world.serialize(),
       entities: this.entities.map(e => { const { pheno: _p, ...rest } = e; return rest; }),
@@ -773,7 +799,7 @@ export class Sim implements ISim {
   }
   static restore(o: unknown): Sim {
     const s = o as Record<string, unknown>;
-    if (!s || s.v !== 1 || !s.cfg || !s.world) throw new Error('Not a Digital Soul world, or from an incompatible version');
+    if (!s || s.v !== 2 || !s.cfg || !s.world) throw new Error('Not a Digital Soul world, or from an incompatible version');
     return new Sim(s.cfg as WorldConfig, s);
   }
   hash(): number { return fnv1a(encode(this.serialize())); }

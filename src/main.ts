@@ -7,7 +7,7 @@ import { App } from './ui/App.ts';
 
 const world = document.getElementById('world')!, ui = document.getElementById('ui')!;
 try {
-  new App(ui, world, openLink(), createWorldView(world));
+  new App(ui, world, openLink(), createWorldView(world, { communityNameOf: (c) => `Community ${c.id}, ${c.size}` }));
 } catch (e) {
   console.error(e);
   const p = document.createElement('p');

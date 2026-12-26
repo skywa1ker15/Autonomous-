@@ -105,3 +105,25 @@ vec4 smoothLayer(sampler2D t, vec2 uv) {
 #endif
 }
 `;
+
+/** Overall exposure before the tone curve. */
+export const EXPOSURE = 1.55;
+/** ACES (Hill's fit of the RRT+ODT), in sRGB primaries. */
+export const TONE = /* glsl */ `
+const mat3 TONE_I = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777);
+const mat3 TONE_O = mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602);
+vec3 aces(vec3 c) {
+  vec3 v = TONE_I * c;
+  v = (v * (v + 0.0245786) - 0.000090537) / (v * (0.983729 * v + 0.4329510) + 0.238081);
+  return clamp(TONE_O * v, 0.0, 1.0);
+}
+`;
+/** The scene light that the final pass will turn into exactly this linear colour. */
+export const UNTONE = /* glsl */ `
+${TONE}
+vec3 untone(vec3 c) {
+  vec3 y = clamp(inverse(TONE_O) * c, 0.0, 0.98);
+  vec3 a = 1.0 - 0.983729 * y, b = 0.0245786 - 0.4329510 * y, k = 0.000090537 + 0.238081 * y;
+  return max(vec3(0.0), inverse(TONE_I) * ((sqrt(b * b + 4.0 * a * k) - b) / (2.0 * a))) / ${EXPOSURE.toFixed(2)};
+}
+`;

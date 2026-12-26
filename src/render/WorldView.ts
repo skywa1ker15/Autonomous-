@@ -36,6 +36,8 @@ export interface WorldView {
   select(id: number | null): void;
   /** Index into the latest GraphMsg.communities; the choice then follows that community's stable id. */
   selectCommunity(index: number | null): void;
+  /** Rings a place on the ground. */
+  selectCell(cell: number | null): void;
   focus(target: Picked, opts?: { follow?: boolean }): void;
   showEvents(e: PlacedEvent[]): void;
   onPick(fn: (p: Picked | null) => void): void;
@@ -68,7 +70,7 @@ export function createWorldView(container: HTMLElement, opts: WorldViewOptions =
   canvas.tabIndex = 0;
   canvas.setAttribute('role', 'application');
   canvas.setAttribute('aria-label', 'Three-dimensional view of the world. Drag to orbit, right-drag or W A S D to move, Q and E to turn, scroll or plus and minus to zoom, Home to reset.');
-  canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;user-select:none;-webkit-user-select:none;';
+  canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;user-select:none;-webkit-user-select:none;';
   if (getComputedStyle(container).position === 'static') container.style.position = 'relative';
   container.appendChild(canvas);
 
@@ -95,7 +97,7 @@ export function createWorldView(container: HTMLElement, opts: WorldViewOptions =
   let communities: CommunityView[] = [];
   let lens: Lens = 'natural';
   let names = false;
-  let selected = -1, lostX = NaN, lostZ = NaN, followed = -1;
+  let selected = -1, chosen = -1, lostX = NaN, lostZ = NaN, followed = -1;
   let hovered = -1;
   let pick: (p: Picked | null) => void = () => {};
   let hover: (p: Hovered | null, x: number, y: number) => void = () => {};
@@ -230,6 +232,7 @@ export function createWorldView(container: HTMLElement, opts: WorldViewOptions =
       if (selected >= 0 && !Number.isNaN(lostX)) {
         marks.select(lostX, lostZ, present ? 1 : 0.35); // once gone, the reticle stays, faint, where it was last seen
       }
+      if (selected < 0 && chosen >= 0) marks.select(relief.cellX(chosen), relief.cellZ(chosen), 0.85);
       if (followed >= 0 && locate(followed)) rig.hold(at.x, at.z);
       if (hovered >= 0 && hovered !== selected && locate(hovered)) marks.hover(at.x, at.z, 1); else marks.hover(0, 0, 0);
       pulses.update(clock);
@@ -355,7 +358,7 @@ export function createWorldView(container: HTMLElement, opts: WorldViewOptions =
           ground.build(relief);
           layers.resize(m.size); fields.resize(m.size); bodies.resize(m.size);
           matter.clear(); ties.clear(); weather.reset(); pulses.clear(); marks.clear();
-          communities = []; communityText = []; fields.selected = -1; selected = -1; ties.selected = -1; followed = -1; hovered = -1; frameAt = -1e9; lostX = NaN;
+          communities = []; communityText = []; fields.selected = -1; selected = -1; chosen = -1; ties.selected = -1; followed = -1; hovered = -1; frameAt = -1e9; lostX = NaN;
           rig.setRelief(relief);
           if (heldLayers && heldLayers.flora.length === m.size * m.size) { layers.set(heldLayers); matter.set(heldLayers, relief); }
           heldLayers = null;
@@ -396,6 +399,7 @@ export function createWorldView(container: HTMLElement, opts: WorldViewOptions =
       ties.sync(store);
     },
     selectCommunity(index) { fields.selected = index === null ? -1 : (communities[index]?.id ?? -1); fields.touch(); },
+    selectCell(cell) { chosen = cell ?? -1; if (selected < 0) marks.clearSelection(); },
     focus(t, o) {
       if (!relief) return;
       followed = -1;

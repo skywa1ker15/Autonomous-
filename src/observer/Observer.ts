@@ -4,12 +4,12 @@
  * and nothing handed out aliases simulation objects. Randomised estimates use streams derived from
  * (seed, tick), so results do not depend on who is watching or how often.
  *
- * Schedule (ticks): looks at acts every 7 and at company every 17, statistics every 60, and — staggered
+ * Schedule (ticks): what those standing on loose matter do every tick, acts every 7, company every 17, statistics every 60, and — staggered
  * so heavy work never coincides — communities and vocabulary each quarter year, patterns each half year, one detector per tick.
  */
 import { ACT_COUNT, EV, EV_NAMES, type Entity, type ISim, type SimEvent } from '../engine/types.ts';
 import { ticksPerYear } from '../engine/config.ts';
-import { Rng } from '../engine/core/rng.ts';
+import { hash01, Rng } from '../engine/core/rng.ts';
 import { readForm } from '../engine/social/language.ts';
 import type { CellInspectMsg, ChronicleEntry, CommunityInspectMsg, CultureMsg, EntityView, GraphMsg } from '../host/protocol.ts';
 import { Chronicle } from './chronicle.ts';
@@ -18,16 +18,22 @@ import { lexicon, materials, packCensus, practices, prunePractices, unpackCensus
 import { Describe } from './describe.ts';
 import { Field, LOOK, MEET } from './field.ts';
 import { Graves } from './graves.ts';
-import { BL_W, Patterns, RD_W, TR_W, type PracticeRecord } from './patterns.ts';
+import { BL_W, CH_W, Patterns, RD_W, TR_W, type PracticeRecord } from './patterns.ts';
 import { Pedigree } from './pedigree.ts';
 import { societyGraph } from './society.ts';
 import { History, newCounts, sample, SAMPLE, STAT_DEFS, STAT_KEYS } from './stats.ts';
-import { dirKey, r2, Ring, Window2 } from './util.ts';
+import { dirKey, keyHi, keyLo, packMap, r2, Ring, unpackMap, Window2, type Packed } from './util.ts';
 import { cellView, graveView, livingView } from './views.ts';
 
 export { STAT_DEFS };
 
-const TRANSFERS = 32768, BLOWS = 16384, READS = 8192, PULSES = 400;
+const TRANSFERS = 32768, BLOWS = 16384, READS = 8192, CHOICES = 16384, PULSES = 400;
+/** Acts on one individual's signals within this many ticks are one occasion, not many; what was heard longer ago is not weighed. */
+const OCCASION = 60;
+/** Cells a signal carries. */
+const HEARING = 5;
+/** Alternative histories of whose signal was followed. */
+const DRAWS = 24;
 const VERSION = 1;
 const PULSE = new Set<number>([EV.BIRTH, EV.DEATH, EV.GIVE, EV.SWAP, EV.SEIZE, EV.STRIKE, EV.KILL, EV.SIGNAL, EV.MATE, EV.FIRE, EV.DISCOVERY, EV.AFFIX]);
 /** Signals outnumber everything else; at most this share of a batch, so they do not push the rest out. */
@@ -58,8 +64,16 @@ export class Observer {
   private transfers = new Ring(TR_W, TRANSFERS);
   private blows = new Ring(BL_W, BLOWS);
   private reads = new Ring(RD_W, READS);
+  private choices = new Ring(CH_W, CHOICES);
+  /** giver·receiver, both alive, who have ever been seen in those roles */
+  private gave = new Set<number>();
   private heeds = new Window2();
-  private reach = new Window2();
+  /** (heeder, heeded) → tick of the last occasion counted */
+  private heedAt = new Map<number, number>();
+  /** listener → tick, signaller, tick, signaller … of what reached it lately, marks included */
+  private ears = new Map<number, number[]>();
+  /** (someone lately heard, draw) → times picked at random on the occasions that heeding took place */
+  private lots = new Window2();
   private infections = new Window2();
   private registry = new Map<number, PracticeRecord>();
   /** cell → what the author of the mark there meant by it, by the author's own strongest reading if not stated */
@@ -94,6 +108,8 @@ export class Observer {
     for (this.stage = 0; this.stage >= 0;) this.detect();
     this.takeCulture();
     this.chron.records.high = sim.entities.length;
+    // Of a world already under way, what the living show counts as known.
+    for (const e of sim.entities) { this.chron.records.generation = Math.max(this.chron.records.generation, e.generation); this.chron.records.children = Math.max(this.chron.records.children, e.children.length); }
   }
   static restore(sim: ISim, data: unknown): Observer {
     if ((data as { v?: number } | null)?.v !== VERSION) throw new Error('Observer record is missing or from an incompatible version');
@@ -109,18 +125,23 @@ export class Observer {
     switch (e.k) {
       case EV.BIRTH: this.birth(e); break;
       case EV.GIVE: case EV.SWAP: case EV.SEIZE:
+        if (e.k === EV.GIVE) this.chosen(e);
         this.transfers.push(t, e.k, a, b, e.m ?? -1, e.q ?? 0, e.m2 ?? -1, e.q2 ?? 0, of.get(a) ?? -1, of.get(b) ?? -1); break;
       case EV.STRIKE: this.blows.push(t, a, b, e.c, of.get(a) ?? -1, of.get(b) ?? -1); break;
-      case EV.SIGNAL: if (e.q) this.reach.add(a, e.q); break;
-      case EV.HEED: if (a >= 0 && b >= 0 && a !== b) this.heeds.add(dirKey(a, b)); break;
+      case EV.SIGNAL: if (e.q) this.heard(e); break;
+      case EV.HEED: if (a >= 0 && b >= 0 && a !== b) this.heeded(a, b, t); break;
+      case EV.DISMANTLE: this.field.dismantled(a); break;
       case EV.INFECTED: case EV.OUTBREAK: if (a >= 0 && e.n !== undefined && e.n >= 0) this.infections.add(dirKey(e.n, a)); break;
       case EV.PRACTICE_NEW: case EV.PRACTICE_COPIED: { const x = this.sim.byId.get(a); if (x) this.learnPractices(x, e.n); break; }
       case EV.MARK: this.inscribed(e); break;
       case EV.READ: {
         const m = this.meant.get(e.c);
+        // A mark is acted on like a signal, so understanding one is a hearing.
+        if ((e.m ?? -1) >= 0 && b >= 0 && a !== b) this.hear(a, b, t);
         if (m && m.author === b && m.form === e.n && a !== b) this.reads.push(t, a, e.c, e.m ?? -1, m.concept);
         break;
       }
+      case EV.PUT: if (a >= 0 && this.sim.world.materials[e.m ?? -1]?.origin === 'flora') this.field.laid(e.c, a, of.get(a) ?? -1, t); break;
       case EV.SOW: if (a >= 0) this.field.sow(e.c, a, of.get(a) ?? -1, t); break;
     }
     // Written before a death is filed, while the individual can still be described.
@@ -134,8 +155,48 @@ export class Observer {
     this.kin.add(e.a, p[0], p[1], gen);
     for (const id of p) if (id >= 0 && !this.sim.byId.has(id)) this.graves.addChild(id, e.a);
     this.chron.extreme('generation', gen, 1, this.born, () => `Generation ${gen} has been reached with the birth of #${e.a}.`, [e.a], e.c);
-    const c = this.sim.byId.get(e.b);
-    if (c) this.chron.extreme('children', c.children.length, 1.2, this.born, () => `#${c.id} now has ${c.children.length} children, more than any individual recorded before.`, [c.id, e.a], e.c);
+    // Either parent may hold the record, and a father may already be dead.
+    for (const id of new Set(p)) {
+      const n = this.sim.byId.get(id)?.children.length ?? this.graves.childrenOf(id);
+      this.chron.extreme('children', n, 1.2, this.born, () => `#${id} now has ${n} children, more than any individual recorded before.`, [id, e.a], e.c);
+    }
+  }
+  /** What a gift says about preference depends on who else could have had it. */
+  private chosen(e: SimEvent): void {
+    const { sim } = this, size = sim.world.size, a = e.a, b = e.b, at = sim.byId.get(a)?.cell ?? e.c, x = at % size, y = Math.floor(at / size);
+    if (a < 0 || b < 0 || a === b) return;
+    let n = 0, back = 0, kin = 0;
+    for (const o of sim.entities) {
+      if (o.id === a || o.id !== b && (o.health <= 0 || Math.abs(o.cell % size - x) > 1 || Math.abs(Math.floor(o.cell / size) - y) > 1)) continue;
+      n++; if (this.gave.has(dirKey(o.id, a))) back++; if (this.kin.relatedness(a, o.id) >= 0.125) kin++;
+    }
+    if (n) this.choices.push(e.t, a, b, n, this.gave.has(dirKey(b, a)) ? 1 : 0, back / n, this.kin.relatedness(a, b) >= 0.125 ? 1 : 0, kin / n);
+    this.gave.add(dirKey(a, b));
+  }
+  /** The event says how many heard; they are the nearest ones. */
+  private heard(e: SimEvent): void {
+    const { sim } = this, size = sim.world.size, x = e.c % size, y = Math.floor(e.c / size), near: { id: number; d: number }[] = [];
+    for (const o of sim.entities) {
+      const d = Math.max(Math.abs(o.cell % size - x), Math.abs(Math.floor(o.cell / size) - y));
+      if (o.id !== e.a && o.health > 0 && d <= HEARING) near.push({ id: o.id, d });
+    }
+    if (near.length > e.q!) near.sort((p, q) => p.d - q.d || p.id - q.id).length = e.q!;
+    for (const o of near) this.hear(o.id, e.a, e.t);
+  }
+  private hear(listener: number, from: number, t: number): void {
+    let l = this.ears.get(listener);
+    if (!l) this.ears.set(listener, l = []);
+    l.push(t, from);
+    if (l.length > 128 && l[0] < t - OCCASION) { let i = 0; while (l[i] < t - OCCASION) i += 2; l.splice(0, i); }
+  }
+  private heeded(a: number, b: number, t: number): void {
+    const k = dirKey(a, b), last = this.heedAt.get(k);
+    if (last !== undefined && t - last < OCCASION) return;
+    this.heedAt.set(k, t); this.heeds.add(k);
+    const l = this.ears.get(a) ?? [], from: number[] = [];
+    for (let i = 0; i < l.length; i += 2) if (t - l[i] <= OCCASION) from.push(l[i + 1]);
+    if (!from.includes(b)) from.push(b);
+    for (let d = 0; d < DRAWS; d++) this.lots.add(dirKey(from[Math.floor(hash01(this.sim.cfg.seed, t, a, d) * from.length)], d));
   }
   private death(e: SimEvent): void {
     this.died++;
@@ -145,7 +206,8 @@ export class Observer {
     const x = this.sim.byId.get(e.a) ?? this.sim.entities.find(y => y.id === e.a);
     if (x) this.graves.bury(x, e.t, cause, e.b, this.comms.of.get(e.a) ?? -1);
     const age = r2((e.q ?? 0) / ticksPerYear(this.sim.cfg));
-    this.chron.extreme('age', age, 1.05, this.died, () => `#${e.a} died at ${age} years, the greatest age recorded so far.`, [e.a], e.c);
+    // While anyone living is older, this is no record.
+    if (!this.sim.entities.some(y => y.id !== e.a && y.health > 0 && e.t - y.born > (e.q ?? 0))) this.chron.extreme('age', age, 1.05, this.died, () => `#${e.a} died at ${age} years, the greatest age reached by anyone so far.`, [e.a], e.c);
   }
   private learnPractices(x: Entity, only?: number): void {
     for (const p of x.practices) {
@@ -173,6 +235,8 @@ export class Observer {
 
   afterStep(): void {
     const t = this.sim.tick;
+    if (this.field.pending.size) this.field.settle(this.sim);
+    this.field.stand(this.sim);
     if (t >= this.due.look) { this.field.look(this.sim, this.comms.of); this.due.look = t + LOOK; }
     if (t >= this.due.meet) { this.field.meet(this.sim, this.comms.of); this.due.meet = t + MEET; }
     // At most one heavier task per tick; whatever is still due runs on the next.
@@ -186,7 +250,10 @@ export class Observer {
 
   private takeStats(): void {
     const { sim } = this, n = sim.entities.length, c = this.comms;
-    this.history.push(sample(sim, { ...this.counts, ticks: sim.tick - this.countedFrom, communities: c.list.length, largest: c.list[0]?.members.length ?? 0, modularity: c.q }));
+    // Membership is up to a quarter year old; the share must be of those members who are still alive.
+    let largest = 0;
+    for (const x of c.list) { let alive = 0; for (const id of x.members) if (sim.byId.has(id)) alive++; if (alive > largest) largest = alive; }
+    this.history.push(sample(sim, { ...this.counts, ticks: sim.tick - this.countedFrom, communities: c.list.length, largest, modularity: c.q }));
     this.counts = newCounts(); this.countedFrom = sim.tick;
     this.census.push([sim.tick, n, this.born, this.died]);
     while (this.census.length > 2 && sim.tick - this.census[1][0] >= 2 * this.half) this.census.shift();
@@ -242,11 +309,14 @@ export class Observer {
     const { sim } = this;
     if (this.found.evaluate(this.stage, {
       sim, rng: new Rng(sim.cfg.seed, 0x7a77 ^ sim.tick), window: 2 * this.half, say: this.say, communities: this.comms, pedigree: this.kin, field: this.field,
-      transfers: this.transfers, blows: this.blows, reads: this.reads, heeds: this.heeds, reach: this.reach, practices: this.registry, mix: this.mix,
+      transfers: this.transfers, blows: this.blows, reads: this.reads, choices: this.choices, heeds: this.heeds, lots: this.lots, draws: DRAWS, practices: this.registry, mix: this.mix,
       infections: this.infections, census: this.census, numbers: this.history.rows.map(r => [r[0], r[1 + STAT_KEYS.indexOf('population')]]),
     }, (k, t) => this.chron.note(k, t, [], -1))) { this.stage++; return; }
     this.stage = -1;
-    this.heeds.rotate(); this.reach.rotate(); this.infections.rotate(); this.field.rotate(sim.tick);
+    this.heeds.rotate(); this.lots.rotate(); this.infections.rotate(); this.field.rotate(sim.tick);
+    for (const k of this.gave) if (!sim.byId.has(keyHi(k)) || !sim.byId.has(keyLo(k))) this.gave.delete(k);
+    for (const [k, t] of this.heedAt) if (sim.tick - t >= OCCASION) this.heedAt.delete(k);
+    for (const id of this.ears.keys()) if (!sim.byId.has(id)) this.ears.delete(id);
   }
 
   /* ───────────── reporting ───────────── */
@@ -299,8 +369,9 @@ export class Observer {
       field: this.field.serialize(), patterns: this.found.serialize(), history: this.history.serialize(),
       counts: { byKind: this.counts.byKind.slice(), byCause: this.counts.byCause.slice() }, countedFrom: this.countedFrom, born: this.born, died: this.died,
       census: this.census.map(r => r.slice()), lowest: Number.isFinite(this.lowest) ? this.lowest : -1,
-      transfers: this.transfers.serialize(), blows: this.blows.serialize(), reads: this.reads.serialize(),
-      heeds: this.heeds.serialize(), reach: this.reach.serialize(), infections: this.infections.serialize(),
+      transfers: this.transfers.serialize(), blows: this.blows.serialize(), reads: this.reads.serialize(), choices: this.choices.serialize(),
+      gave: Float64Array.from(this.gave), heedAt: packMap(this.heedAt), ears: [...this.ears].map(([id, l]) => ({ id, l: Float64Array.from(l) })),
+      heeds: this.heeds.serialize(), lots: this.lots.serialize(), infections: this.infections.serialize(),
       registry: [...this.registry].map(([id, r]) => ({ id, ...r, steps: r.steps.map(s => ({ ...s })) })), meant: [...this.meant].map(([cell, m]) => ({ cell, ...m })),
       tally: tallies(this.tally), mix: [tallies(this.mix[0]), tallies(this.mix[1])], due: { ...this.due }, stage: this.stage, words: packCensus(this.say.census),
       graph: this.graph(), culture: this.culture(),
@@ -311,7 +382,7 @@ export class Observer {
     const d = o as {
       chronicle: unknown; kin: unknown; graves: unknown; communities: unknown; field: unknown; patterns: unknown; history: unknown;
       counts: { byKind: Float64Array; byCause: Float64Array }; countedFrom: number; born: number; died: number; census: number[][]; lowest: number;
-      transfers: unknown; blows: unknown; reads: unknown; heeds: unknown; reach: unknown; infections: unknown;
+      transfers: unknown; blows: unknown; reads: unknown; choices?: unknown; gave?: Float64Array; heedAt?: Packed; ears?: { id: number; l: Float64Array }[]; heeds: unknown; lots?: unknown; infections: unknown;
       registry: ({ id: number } & PracticeRecord)[]; meant: { cell: number; author: number; form: number; concept: number }[];
       tally: Tallies; mix: [Tallies, Tallies]; due: Record<Task, number>; stage: number; words: Int32Array; graph: GraphMsg; culture: CultureMsg;
     };
@@ -321,7 +392,13 @@ export class Observer {
     this.counts.byKind.set(d.counts.byKind.subarray(0, this.counts.byKind.length)); this.counts.byCause.set(d.counts.byCause.subarray(0, this.counts.byCause.length));
     this.countedFrom = d.countedFrom; this.born = d.born; this.died = d.died; this.census = d.census.map(r => r.slice()); this.lowest = d.lowest < 0 ? Infinity : d.lowest;
     this.transfers = Ring.restore(TR_W, TRANSFERS, d.transfers); this.blows = Ring.restore(BL_W, BLOWS, d.blows); this.reads = Ring.restore(RD_W, READS, d.reads);
-    this.heeds = Window2.restore(d.heeds); this.reach = Window2.restore(d.reach); this.infections = Window2.restore(d.infections);
+    // Absent from records written before these were kept: counting then starts now.
+    if (d.choices) this.choices = Ring.restore(CH_W, CHOICES, d.choices);
+    this.gave = new Set(d.gave);
+    if (d.heedAt) this.heedAt = unpackMap(d.heedAt);
+    this.ears = new Map((d.ears ?? []).map(({ id, l }) => [id, [...l]]));
+    if (d.lots) { this.lots = Window2.restore(d.lots); this.heeds = Window2.restore(d.heeds); }
+    this.infections = Window2.restore(d.infections);
     this.registry = new Map(d.registry.map(({ id, ...r }) => [id, { ...r, steps: r.steps.map(s => ({ ...s })) }]));
     this.meant = new Map(d.meant.map(({ cell, ...m }) => [cell, m]));
     this.tally = tallies(d.tally); this.mix = [tallies(d.mix[0]), tallies(d.mix[1])];

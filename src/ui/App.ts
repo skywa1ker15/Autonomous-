@@ -1,6 +1,6 @@
 import type { Command, HostMsg, Link } from '../host/protocol.ts';
 import { ACT_NAMES } from '../engine/types.ts';
-import { attr, h, icon, iconButton, show, text } from './dom.ts';
+import { attr, css, h, icon, iconButton, show, text } from './dom.ts';
 import { Chronicle } from './books/Chronicle.ts';
 import { Culture } from './books/Culture.ts';
 import { download, Measures } from './books/Measures.ts';
@@ -21,9 +21,12 @@ const BOOK_TITLE: Record<Book, string> = { chronicle: 'Chronicle', culture: 'Cul
 /** Messages that arrive in parts too large or too frequent to matter to the panels go to the view only. */
 const VIEW_ONLY = new Set<HostMsg['t']>(['terrain', 'layers', 'pulse']);
 
+/** A count, not a stretch of time: at full speed days pass within a frame. */
+const LATEST = 40;
+
 export class App {
   readonly state = new State();
-  private link: Link; private view: View; private root: HTMLElement;
+  private link: Link; private view: View; private root: HTMLElement; private stage: HTMLElement; private mast: Masthead;
   private ctx: Ctx;
   private strata: Strata; private rail: Rail; private find: Find; private keys = new Shortcuts(); private dormant: Dormant; private notices: Notices;
   private left: HTMLElement; private leftTitle = h('h2'); private leftBody = h('div', { class: 'sheet-body' });
@@ -31,10 +34,12 @@ export class App {
   private books; private inspectors;
   private live = h('div', { class: 'sr', role: 'status', attrs: { 'aria-live': 'polite' } });
   private tip = h('div', { class: 'hover-tip', hidden: true });
+  /** Says what the lights are, in the picture itself, until someone has opened one. */
+  private caption = h('p', { class: 'caption', hidden: true }); private met = false;
   private worldId = ''; private errorSeen = 0;
 
   constructor(root: HTMLElement, stage: HTMLElement, link: Link, view: View) {
-    this.root = root; this.link = link; this.view = view;
+    this.root = root; this.stage = stage; this.link = link; this.view = view;
     const state = this.state;
     const ctx: Ctx = this.ctx = {
       state,
@@ -55,7 +60,7 @@ export class App {
     };
     this.find = new Find(ctx);
     this.strata = new Strata(ctx);
-    this.rail = new Rail(ctx, () => { this.menu(false); this.find.open(); }, () => { this.menu(false); this.keys.open(); });
+    this.rail = new Rail(ctx, () => { this.menu(false); this.find.open(); }, () => { this.menu(false); this.keys.open(); }, () => this.menu(true));
     this.dormant = new Dormant(ctx); this.notices = new Notices(ctx);
     this.books = { chronicle: new Chronicle(ctx), culture: new Culture(ctx), measures: new Measures(ctx), worlds: new Worlds(ctx), intervene: new Intervene(ctx) };
     this.inspectors = { entity: new Individual(ctx), community: new Community(ctx), cell: new Place(ctx) };
@@ -63,7 +68,7 @@ export class App {
     this.left = h('aside', { class: 'sheet left glass', hidden: true, tabindex: -1 }, h('header', { class: 'sheet-head' }, this.leftTitle, iconButton('close', 'Close (Esc)', () => ctx.openBook(null))), this.leftBody);
     this.right = h('aside', { class: 'sheet right glass', hidden: true, tabindex: -1, attrs: { 'aria-label': 'Selection' } });
     this.menuBtn = h('button', { class: 'ib menu-btn', attrs: { 'aria-label': 'Views and books', 'aria-expanded': 'false' }, on: { click: () => this.menu(!this.root.classList.contains('menu-open')) } }, icon('menu'));
-    root.append(new Masthead(ctx).el, this.menuBtn, this.rail.el, this.left, this.right, this.strata.el, this.notices.el, this.tip, this.live, this.find.el, this.keys.el, this.dormant.el);
+    root.append((this.mast = new Masthead(ctx)).el, this.menuBtn, this.rail.el, this.left, this.right, this.strata.el, this.notices.el, this.caption, this.rail.key, this.tip, this.live, this.find.el, this.keys.el, this.dormant.el);
 
     new ResizeObserver(() => this.insets()).observe(root);
     state.on(['status', 'link'], () => { this.dormant.render(); if (state.error && state.error.n !== this.errorSeen) { this.errorSeen = state.error.n; this.books.worlds.failed(); } this.renderBook(['worlds', 'intervene']); });
@@ -74,6 +79,8 @@ export class App {
     state.on(['cursor'], () => { if (state.book === 'measures') this.books.measures.draw(); });
     state.on(['inspect', 'selection', 'follow', 'graph'], () => this.renderInspector());
     state.on(['log', 'range', 'cursor', 'lens', 'frame'], () => this.feedEvents());
+
+    state.on(['status', 'frame', 'selection', 'book', 'lens'], () => this.explain());
 
     view.onPick((t) => {
       if (t?.entity !== undefined) this.select({ kind: 'entity', id: t.entity });
@@ -108,7 +115,7 @@ export class App {
     if (VIEW_ONLY.has(m.t)) return;
     this.state.handle(m);
     if (m.t === 'status' && m.worldId && m.worldId !== this.worldId) {
-      this.worldId = m.worldId; this.strata.release(); this.view.select(null); this.view.selectCommunity(null);
+      this.worldId = m.worldId; this.strata.release(); this.view.select(null); this.view.selectCommunity(null); this.view.selectCell(null);
       document.title = `World ${m.config.seed} \u00b7 Digital Soul`;
     }
     // The first message holds only the latest entries; the band would look empty before them. The rest follows in pages.
@@ -132,6 +139,7 @@ export class App {
       state.place = s?.kind === 'cell' ? { cell: s.cell, data: null } : null;
       view.select(s?.kind === 'entity' ? s.id : null);
       view.selectCommunity(s?.kind === 'community' ? this.communityIndex(s.id) : null);
+      view.selectCell(s?.kind === 'cell' ? s.cell : null);
     }
     if (s?.kind === 'entity') this.send({ t: 'inspect', id: s.id });
     if (s?.kind === 'community') this.send({ t: 'inspectCommunity', id: s.id });
@@ -149,6 +157,7 @@ export class App {
   private renderInspector(): void {
     const s = this.state.selection;
     const was = this.right.hidden;
+    if (!s && this.right.contains(document.activeElement)) this.stage.querySelector('canvas')?.focus({ preventScroll: true });
     show(this.right, !!s);
     this.root.classList.toggle('has-right', !!s); this.insets();
     if (!s) return;
@@ -162,10 +171,12 @@ export class App {
     const { state } = this;
     const inside = this.left.contains(document.activeElement) || this.right.contains(document.activeElement);
     const changed = state.book !== b;
+    if (changed) this.books.intervene.cancel();
     state.book = b;
+    if (b) attr(this.left, 'data-book', b); // its width depends on the book, so this comes before measuring
     show(this.left, !!b); this.root.classList.toggle('has-left', !!b); this.insets();
     if (b) {
-      text(this.leftTitle, BOOK_TITLE[b]); attr(this.left, 'data-book', b); attr(this.left, 'aria-label', BOOK_TITLE[b]);
+      text(this.leftTitle, BOOK_TITLE[b]); attr(this.left, 'aria-label', BOOK_TITLE[b]);
       if (changed) { this.leftBody.replaceChildren(this.books[b].el); this.leftBody.scrollTop = 0; }
       if (b === 'worlds' && changed) this.books.worlds.opened();
       if (b === 'culture') this.books.culture.open(detail);
@@ -180,9 +191,16 @@ export class App {
 
   /** Keeps the world centred in the part of the window the panels leave free. */
   private insets(): void {
-    const w = this.root.clientWidth, side = (el: HTMLElement): number => { const b = el.hidden ? 0 : el.getBoundingClientRect().width; return b < w * 0.7 ? b : 0; };
-    const rail = this.rail.el.offsetParent && w > 760 ? this.rail.el.getBoundingClientRect().right : 0;
-    this.view.setInsets({ left: rail + (w > 760 ? side(this.left) : 0), right: w > 760 ? side(this.right) : 0, bottom: this.strata.el.getBoundingClientRect().height });
+    const w = this.root.clientWidth, phone = w <= 760, side = (el: HTMLElement): number => (el.hidden || phone ? 0 : el.offsetWidth);
+    const stage = this.stage.getBoundingClientRect();
+    // On a phone the stage itself ends where an open sheet begins; only what still overlaps it counts.
+    const left = (phone ? 0 : this.rail.el.offsetLeft + this.rail.el.offsetWidth) + side(this.left), right = side(this.right), free = Math.max(0, w - left - right);
+    css(this.root, '--free-x', `${Math.round(left + free / 2)}px`); css(this.root, '--free-w', `${Math.round(free)}px`);
+    this.root.classList.toggle('tight', free < 360);
+    this.view.setInsets({
+      left, right,
+      top: phone ? this.mast.el.offsetTop + this.mast.el.offsetHeight : 0, bottom: Math.max(0, stage.bottom - this.strata.el.getBoundingClientRect().top),
+    });
   }
   private setLens(l: Lens): void { this.state.lens = l; this.view.setLens(l); this.state.emit('lens'); this.menu(false); }
   private setOverlay(o: Overlay, on: boolean): void { this.state.overlays[o] = on; this.view.setOverlay(o, on); this.state.emit('lens'); }
@@ -195,17 +213,27 @@ export class App {
   }
 
   private eventsKey = '';
-  /** Which recorded happenings the world shows: those around a held or hovered moment, else the chosen range, else the last few days. */
+  /** Which recorded happenings the world shows: those around a held or hovered moment, else the chosen range, else the latest few dozen. */
   private feedEvents(): void {
     const { state } = this;
     if (!state.overlays.events) { if (this.eventsKey) { this.eventsKey = ''; this.view.showEvents([]); } return; }
     const day = state.config.ticksPerDay, [a, b] = state.window(), t = state.cursor;
-    const [lo, hi] = t !== null ? [t - Math.max(day / 2, (b - a) / 120), t + Math.max(day / 2, (b - a) / 120)] : state.range ?? [state.tick - day * 4, Infinity];
-    const es = state.log.entries.filter((e) => e.cell >= 0 && e.tick >= lo && e.tick <= hi).sort((x, y) => y.weight - x.weight).slice(0, 200);
+    const [lo, hi] = t !== null ? [t - Math.max(day / 2, (b - a) / 120), t + Math.max(day / 2, (b - a) / 120)] : state.range ?? [-Infinity, Infinity];
+    const placed = state.log.entries.filter((e) => e.cell >= 0 && e.tick >= lo && e.tick <= hi);
+    const es = (t === null && !state.range ? placed.slice(-LATEST) : placed).sort((x, y) => y.weight - x.weight).slice(0, 200);
     const key = `${es.length}|${es[0]?.id}|${es[es.length - 1]?.id}|${es.reduce((s, e) => s + e.id, 0)}`;
     if (key === this.eventsKey) return;
     this.eventsKey = key;
     this.view.showEvents(es.map(({ cell, kind, tick, weight }) => ({ cell, kind, tick, weight })));
+  }
+
+  private explain(): void {
+    const { state } = this, n = state.population(), s = state.status;
+    if (state.selection?.kind === 'entity') this.met = true;
+    show(this.caption, !this.met && n > 0 && !!state.frame && !state.selection && !state.book && s?.phase !== 'catching-up');
+    if (this.caption.hidden) return;
+    const verb = matchMedia('(pointer: coarse)').matches ? 'Tap' : 'Click';
+    text(this.caption, n === 1 ? `The one light is the only individual alive. ${verb} it to see its life and mind.` : `Each light is one living individual. ${verb} any of them to see its life and mind.`);
   }
 
   private hover(id: number | undefined, x: number, y: number): void {
@@ -221,7 +249,7 @@ export class App {
     if (e.ctrlKey || e.metaKey || e.altKey || document.querySelector('dialog[open]')) return;
     if (e.key === 'Escape') {
       if (t instanceof HTMLInputElement && t.type === 'search' && t.value) return;
-      if (this.rail.closeFly() || this.strata.release()) return;
+      if (this.rail.closeFly() || this.books.intervene.cancel() || this.strata.release()) return;
       if (this.root.classList.contains('menu-open')) { this.menu(false); this.menuBtn.focus(); return; }
       if (this.left.contains(t) || (this.state.book && !this.state.selection)) { if (this.state.book) this.openBook(null); return; }
       if (this.state.selection) { this.select(null); return; }

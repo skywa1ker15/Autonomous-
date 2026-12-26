@@ -111,8 +111,9 @@ export interface IWorld {
    * The chemistry of THIS world. Pure function of (seed, props of a and b, process); symmetric in a/b.
    * Returns material id (registering it if new) or -1 when nothing happens.
    */
-  combine(a: number, b: number, process: number, who: number, tick: number): number;
-  ignite(cell: number, fuel: number): void;
+  combine(a: number, b: number, process: number, who: number, tick: number, fireHere?: boolean): number;
+  /** Returns whether the cell is burning afterwards. */
+  ignite(cell: number, fuel: number): boolean;
   /** Total matter ledger for conservation tests: units created by growth, destroyed by decay/eating etc. */
   readonly ledger: { grown: number; decayed: number; burned: number };
   /** Codec-friendly plain object of ALL state incl. rng. */
@@ -151,13 +152,15 @@ export interface Episode {
   tick: number; act: number; concept: number; other: number; cell: number;
   /** Felt outcome −1..1. */
   value: number;
-  /** |felt − expected| at encoding. */
+  /** |felt − expected| at encoding. What others do to one is not predicted, so there expected is 0. */
   surprise: number;
   strength: number;
   /** 0 = lived it, n = heard at n removes. */
   hops: number;
   /** Who it originally happened to, as currently believed. */
   subject: number;
+  /** Who did it: the subject itself, or someone who did it to the subject. */
+  by: number;
   /** Times this trace has been altered by recall or retelling. */
   distortions: number;
 }
@@ -174,6 +177,8 @@ export interface Relation {
   /** times I acted on what they signalled */
   heeded: number;
   harmed: number;
+  /** cell where last perceived, −1 when looked for there and not found */
+  seen: number;
 }
 /** value = general worth learned from any use; eat = expected felt result of ingesting (valid once eaten > 0) */
 export interface MatBelief { mat: number; value: number; eat: number; eaten: number; n: number; swapped: number }
@@ -247,8 +252,12 @@ export interface Entity {
   heeding: number;
   /** last thing that damaged health, for truthful cause of death */
   harm: { cause: number; by: number };
-  /** Outcome of the latest act as visible to onlookers, −1..1 */
-  shown: number;
+  /** The latest COMPLETED act as onlookers could see it: what was done, with what, by which technique, and how it turned out (−1..1). */
+  shown: number; shownAct: number; shownMat: number; shownRecipe: { a: number; b: number; process: number } | null; shownPractice: number;
+  /** technique used in the act under way, shown once it is finished */
+  using: { a: number; b: number; process: number } | null;
+  /** matter this body is made of; comes only from its carrier and from food, and is what it leaves behind */
+  mass: number;
   /** last few acts with the material involved, newest last */
   trace: PracticeStep[];
   /** bodily standing (weighted by what this individual cares about) at the last decision */

@@ -123,7 +123,7 @@ export function scrollSpy(scroller: HTMLElement, sections: Section[]): HTMLEleme
   let cur = -1;
   const mark = (): void => {
     const y = scroller.scrollTop + nav.offsetHeight + 40, end = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2 && scroller.scrollTop > 0;
-    let i = 0;
+    let i = Math.max(0, sections.findIndex((sec) => !sec.el.hidden));
     sections.forEach((sec, j) => { if (!sec.el.hidden && sec.el.offsetTop <= y) i = j; });
     if (end) i = sections.length - 1;
     if (i === cur) return;

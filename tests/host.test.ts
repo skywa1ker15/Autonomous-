@@ -18,7 +18,7 @@ import { FileStorage, lockDirectory } from '../src/server/FileStorage.ts';
 import { createWorldServer, originAllowed, tokenMatches } from '../src/server/server.ts';
 
 /* A miniature world: a stochastic body count and a number that depends on every step so far. */
-const behaviour = { deadAt: Infinity, throwAt: Infinity, burnMs: 0, observerThrows: false };
+const behaviour = { deadAt: Infinity, throwAt: Infinity, burnMs: 0, observerThrows: false, recordThrows: false, unwritable: false, pad: undefined as Uint8Array | undefined };
 class Mini {
   cfg: WorldConfig; tick = 0; rng: Rng; x = 0; entities: unknown[]; byId = new Map(); nextId = 1; decisionsMade = 0;
   interventions: { tick: number; what: Intervention }[] = []; sink: ISim['sink'] = null; world: unknown;
@@ -39,7 +39,7 @@ class Mini {
     if (this.tick >= behaviour.deadAt) this.entities = [];
   }
   intervene(what: Intervention): void { this.interventions.push({ tick: this.tick, what }); this.x += 1; }
-  serialize(): unknown { return { cfg: this.cfg, tick: this.tick, x: this.x, rng: this.rng.getState(), n: this.entities.length, i: this.interventions }; }
+  serialize(): unknown { if (behaviour.unwritable) throw new Error('unwritable'); return { pad: behaviour.pad, cfg: this.cfg, tick: this.tick, x: this.x, rng: this.rng.getState(), n: this.entities.length, i: this.interventions }; }
   static restore(o: unknown): Mini {
     const s = o as { cfg: WorldConfig; tick: number; x: number; rng: Uint32Array; n: number; i: Mini['interventions'] };
     const m = new Mini(s.cfg);
@@ -60,7 +60,7 @@ class Watcher {
     const e = { id: this.log.length, tick: this.sim.tick, kind: 'k', text: 't', actors: [], cell: -1, weight: 1 };
     this.log.push(e); this.fresh.push(e);
   }
-  serialize(): unknown { return { rows: this.rows, log: this.log }; }
+  serialize(): unknown { if (behaviour.recordThrows) throw new Error('illegible'); return { rows: this.rows, log: this.log }; }
   statRows(since: number): number[][] { return this.rows.filter((r) => r[0] > since); }
   graph(): unknown { return { t: 'graph', tick: 0, communities: [], edges: new Int32Array(0) }; }
   culture(): unknown { return { t: 'culture', tick: 0, materials: [], practices: [], words: [], patterns: [] }; }
@@ -75,10 +75,11 @@ class Watcher {
 const mini: Engine = {
   create: (c) => new Mini(c) as unknown as ISim,
   restore: (s) => Mini.restore(s) as unknown as ISim,
-  observe: (sim, s) => { const w = new Watcher(sim as unknown as Mini); if (s) Object.assign(w, structuredClone(s)); return w as unknown as IObserver; },
+  observe: (sim, s) => { const w = new Watcher(sim as unknown as Mini); if (s && !Array.isArray((s as Watcher).rows)) throw new Error('unknown record'); if (s) Object.assign(w, structuredClone(s)); return w as unknown as IObserver; },
 };
 
 const small: Partial<WorldConfig> = { size: 16, founders: 5, seed: 42 };
+const gunzip = async (b: Uint8Array): Promise<Uint8Array> => new Uint8Array(await new Response(new Blob([b as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
 const sleep = (ms: number): Promise<void> => new Promise((r) => { setTimeout(r, ms); });
 async function until(ok: () => unknown, ms = 5000): Promise<void> {
   const t = Date.now();
@@ -99,7 +100,7 @@ function attach(host: WorldHost, operator = true) {
 const simOf = (h: WorldHost): ISim => (h as unknown as { sim: ISim }).sim;
 const tempDir = (): string => { const d = mkdtempSync(join(tmpdir(), 'dsoul-')); dirs.push(d); return d; };
 afterEach(async () => {
-  Object.assign(behaviour, { deadAt: Infinity, throwAt: Infinity, burnMs: 0, observerThrows: false });
+  Object.assign(behaviour, { deadAt: Infinity, throwAt: Infinity, burnMs: 0, observerThrows: false, recordThrows: false, unwritable: false, pad: undefined });
   for (const h of hosts.splice(0)) await h.shutdown();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
@@ -365,6 +366,49 @@ describe('clock', () => {
     expect(simOf(w.host).hash()).toBe(whole.hash());
     expect(w.host.status().error).toContain('Measurement failed');
   });
+  it('survives a state that cannot be written, says so, and saves again when it can', async () => {
+    const w = open({ tps: 0, autosaveMs: 5, log: () => undefined });
+    w.send({ t: 'open', fallback: small });
+    await until(() => w.host.status().tick > 0);
+    // Autosave runs inside the clock, where an escaping exception would end the whole process.
+    behaviour.unwritable = true;
+    await until(() => w.host.status().error?.includes('unwritable'));
+    const tick = w.host.status().tick;
+    await until(() => w.host.status().tick > tick + 100);
+    expect(w.host.status().durable).toBe(false);
+    behaviour.unwritable = false;
+    await until(() => w.host.status().durable);
+  });
+  it('saves the world even when its measurements cannot be written', async () => {
+    const storage = new MemoryStorage(true), a = await advanced(60, { storage, log: () => undefined }), h = simOf(a.host).hash();
+    behaviour.recordThrows = true;
+    a.send({ t: 'speed', tps: 3 });
+    await a.host.shutdown();
+    behaviour.recordThrows = false;
+    const b = open({ storage });
+    b.send({ t: 'open', fallback: {} });
+    await until(() => b.errors().some((e) => e.includes('observation begins anew')));
+    expect(b.host.status().tick).toBe(60);
+    expect(simOf(b.host).hash()).toBe(h);
+  });
+  it('continues a world whose measurements are unreadable, keeping the original files', async () => {
+    const storage = new MemoryStorage(true), a = await advanced(60, { storage }), id = a.host.status().worldId, h = simOf(a.host).hash();
+    await a.host.shutdown();
+    const meta = (await storage.list())[0], snap = decode(await gunzip((await storage.load(id))[0])) as { observer: unknown };
+    snap.observer = { fromAnotherVersion: true };
+    const old = encode(snap);
+    await storage.save(id, meta, old);
+    const b = open({ storage });
+    b.send({ t: 'open', fallback: {} });
+    await until(() => b.errors().some((e) => e.includes('observation begins anew')));
+    expect(simOf(b.host).hash()).toBe(h);
+    const now = b.host.status().worldId;
+    expect(now).not.toBe(id); expect(await storage.getLast()).toBe(now);
+    expect((await storage.load(now)).length).toBe(1); expect((await storage.load(id))[0]).toBe(old);
+    b.send({ t: 'import', data: old });
+    await until(() => b.host.status().worldId !== now);
+    expect(simOf(b.host).hash()).toBe(h);
+  });
 });
 
 describe('viewers', () => {
@@ -431,11 +475,40 @@ describe('the real engine', () => {
 describe('server', () => {
   it('checks tokens and origins', () => {
     expect([tokenMatches('abc', 'abc'), tokenMatches('ab', 'abc'), tokenMatches(null, 'abc'), tokenMatches('', 'abc')]).toEqual([true, false, false, false]);
-    const ok = (origin?: string, o = {}): boolean => originAllowed(origin, 'me.net:8787', o);
-    expect([ok(), ok('http://me.net:8787'), ok('http://localhost:5173'), ok('https://evil.net'), ok('null')]).toEqual([true, true, true, false, false]);
+    const ok = (origin?: string, o = {}): boolean => originAllowed(origin, '10.0.0.2:8787', o);
+    expect([ok(), ok('http://10.0.0.2:8787'), ok('http://localhost:5173'), ok('https://evil.net'), ok('null')]).toEqual([true, true, true, false, false]);
     expect(ok('https://evil.net', { operatorToken: 'x' })).toBe(true);
     expect([ok('https://a.io', { allowedOrigins: ['https://a.io'] }), ok('http://localhost:1', { allowedOrigins: ['https://a.io'] }), ok('https://z', { allowedOrigins: ['*'] })]).toEqual([true, false, true]);
   });
+  it('does not mistake a foreign domain pointed at this address for its own page', () => {
+    const own = (host: string): boolean => originAllowed(`http://${host}`, host, {});
+    expect([own('evil.net:8787'), own('localhost.evil.net'), own('nas:8787'), own('nas.local:8787'), own('[fd00::1]:8787'), own('127.0.0.1:8787')]).toEqual([false, false, true, true, true, true]);
+    expect(originAllowed('https://me.net', 'me.net', { allowedOrigins: ['https://me.net'] })).toBe(true);
+  });
+  it('lets a slow viewer finish a large export, and lets go of one that stopped', async () => {
+    const pad = new Uint8Array(72 << 20), noise = new Uint32Array(pad.buffer), rng = new Rng(1);
+    for (let i = 0; i < noise.length; i++) noise[i] = rng.next() * 2 ** 32; // incompressible
+    const host = new WorldHost({ engine: mini, storage: new MemoryStorage(true), mode: 'server', tps: 50 });
+    hosts.push(host);
+    await host.open(small);
+    const s = createWorldServer({ host, staticDir: '/nonexistent', goneMs: 600 });
+    await new Promise<void>((r) => { s.http.listen(0, '127.0.0.1', r); });
+    const ws = new WebSocket(`ws://127.0.0.1:${(s.http.address() as AddressInfo).port}/ws`);
+    try {
+      await new Promise((ok, fail) => { ws.on('open', ok); ws.on('error', fail); });
+      const raw = (ws as unknown as { _socket: import('node:net').Socket })._socket;
+      behaviour.pad = pad;
+      ws.send(encode({ t: 'export' } satisfies Command));
+      await until(() => raw.bytesRead > 1 << 20, 30_000);
+      behaviour.pad = undefined;
+      // Far slower than the world talks, for several times the patience of the server.
+      for (const end = performance.now() + 2500; performance.now() < end;) { raw.pause(); await sleep(200); raw.resume(); await sleep(1); }
+      expect(raw.bytesRead).toBeLessThan(64 << 20);
+      expect(host.viewerCount).toBe(1);
+      raw.pause();
+      await until(() => host.viewerCount === 0, 5000);
+    } finally { ws.terminate(); await s.close(); }
+  }, 60_000);
   it('serves viewers, operators and files over a real socket', async () => {
     const dir = tempDir(), dist = join(dir, 'dist');
     mkdirSync(join(dist, 'assets'), { recursive: true });

@@ -7,7 +7,7 @@ export const REL_MAX = 48;
 export function relation(e: Entity, id: number, tick: number): Relation {
   let r = e.rel.get(id);
   if (!r) {
-    r = { valence: 0, familiarity: 0, trust: 0.5, balance: 0, met: tick, last: tick, heeded: 0, harmed: 0 };
+    r = { valence: 0, familiarity: 0, trust: 0.5, balance: 0, met: tick, last: tick, heeded: 0, harmed: 0, seen: -1 };
     if (e.rel.size >= REL_MAX) {
       let worst = -1, ws = Infinity;
       for (const [k, x] of e.rel) {

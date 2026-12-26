@@ -64,6 +64,8 @@ void main() {
 }
 `;
 const SUB = 4;
+/** Cells apart that two sightings may lie and still be joined. */
+const SEEN = 4;
 
 /** Reticles, and the path a selected individual has really taken: one dot per cell it stood in. */
 export class Marks {
@@ -111,9 +113,11 @@ export class Marks {
       const x = relief.cellX(this.cells[i]), z = relief.cellZ(this.cells[i]);
       dp.setXYZ(i, x, relief.surface(x, z) + 0.09, z); da.setX(i, i / TRAIL);
       const last = i === n - 1, x1 = last ? x : relief.cellX(this.cells[i + 1]), z1 = last ? z : relief.cellZ(this.cells[i + 1]);
+      // A fast world is seen every so many ticks. Where cells in between went unseen, no line claims to know the way.
+      const far = Math.hypot(x1 - x, z1 - z) > SEEN;
       for (let q = 0; q < (last ? 1 : SUB); q++) {
-        const f = q / SUB, a = x + (x1 - x) * f, b = z + (z1 - z) * f;
-        lp.setXYZ(k, a, relief.surface(a, b) + 0.09, b); la.setX(k++, (i + f) / TRAIL);
+        const f = far && q ? (q === 1 ? 0.001 : 0.999) : q / SUB, a = x + (x1 - x) * f, b = z + (z1 - z) * f;
+        lp.setXYZ(k, a, relief.surface(a, b) + 0.09, b); la.setX(k++, far && q ? 1 : (i + f) / TRAIL);
       }
     }
     for (const a of [lp, la, dp, da]) a.needsUpdate = true;

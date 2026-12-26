@@ -15,7 +15,10 @@ const SITE_MAX = 3000;
 /** Gathering counts as a return to a sown place only after this long. */
 const SOW_LAG = 200, SITE_LIFE = 4800;
 
-export interface SowSite { by: number; comm: number; tick: number; centre: number; ring: number }
+/** One in this many places where plant matter was laid down is watched as a comparison for those where it sprouted. */
+const LAID_SHARE = 5;
+
+export interface SowSite { by: number; comm: number; tick: number; centre: number; ring: number; sown: boolean }
 
 export class Field {
   /** pair → expected number of looks at which both were in the same 4×4 patch */
@@ -23,8 +26,13 @@ export class Field {
   meets: [number, number] = [0, 0];
   /** community·65536 + block → looks */
   ranges = new Window2();
-  /** [own pile seen, own taken, others' pile seen, others' taken], halved at each rotation */
+  /** [decisions on own pile, of these own taken, on others' pile, of these taken], halved at each rotation */
   piles = new Float64Array(4);
+  /**
+   * individual about to decide while standing on useful matter → 0 own pile, 2 another's (+1: turned to a structure).
+   * Settled on the next tick: whoever takes usually takes all, and the emptied place no longer shows that anything was there.
+   */
+  pending = new Map<number, number>();
   sites = new Map<number, SowSite>();
   /** occupancy since the last settlement review */
   occ: Float64Array; visited: Uint8Array;
@@ -43,15 +51,18 @@ export class Field {
   block(cell: number, size: number): number { return Math.floor(Math.floor(cell / size) / BLOCK) * this.side + Math.floor((cell % size) / BLOCK); }
   blockSide(): number { return this.side; }
 
-  look(sim: ISim, of: Map<number, number>): void {
-    const w = sim.world, size = w.size;
-    for (const e of sim.entities) {
+  /** Notes who will next decide while standing on useful loose matter. Every tick: such moments are too rare to sample. */
+  stand(sim: ISim): void {
+    const w = sim.world;
+    if (w.piles.size) for (const e of sim.entities) {
+      if (e.walking > 0 || e.busyUntil > sim.tick) continue;
       const pile = w.piles.get(e.cell);
-      if (pile && pile.depositor >= 0 && pile.stacks.some(s => s.qty >= 0.05 && (e.mats.get(s.mat)?.value ?? 0) > 0.02)) {
-        const o = pile.depositor === e.id ? 0 : 2;
-        this.piles[o]++;
-        if (e.act === ACT.TAKE) this.piles[o + 1]++;
-      }
+      if (pile && pile.depositor >= 0 && pile.stacks.some(s => s.qty >= 0.05 && (e.mats.get(s.mat)?.value ?? 0) > 0.02)) this.pending.set(e.id, pile.depositor === e.id ? 0 : 2);
+    }
+  }
+  look(sim: ISim, of: Map<number, number>): void {
+    const size = sim.world.size;
+    for (const e of sim.entities) {
       if (e.act !== ACT.GATHER || !this.sites.size) continue;
       const c = of.get(e.id) ?? -1, x = e.cell % size, y = Math.floor(e.cell / size);
       for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
@@ -62,11 +73,29 @@ export class Field {
       }
     }
   }
+  /** One step later: what did those standing on useful matter then do? */
+  settle(sim: ISim): void {
+    for (const [id, o] of this.pending) {
+      const e = sim.byId.get(id), d = e?.decisions[e.decisions.length - 1];
+      if (!e || !d || d.tick !== sim.tick - 1) continue;
+      this.piles[o & 2]++;
+      if (e.act === ACT.TAKE && !(o & 1)) this.piles[(o & 2) + 1]++;
+    }
+    this.pending.clear();
+  }
+  dismantled(by: number): void { const o = this.pending.get(by); if (o !== undefined) this.pending.set(by, o | 1); }
   sow(cell: number, by: number, comm: number, tick: number): void {
     // The first sowing dates the site; later ones by the same group extend it rather than restart it.
-    if (cell < 0 || this.sites.has(cell)) return;
+    if (cell >= 0 && !this.sites.get(cell)?.sown) this.watch(cell, { by, comm, tick, centre: 0, ring: 0, sown: true });
+  }
+  /** Matter is laid down where people already are, so even an unsprouted heap marks a place they come back to. */
+  laid(cell: number, by: number, comm: number, tick: number): void {
+    if (cell >= 0 && !this.sites.has(cell) && hash32(cell, tick, by) % LAID_SHARE === 0) this.watch(cell, { by, comm, tick, centre: 0, ring: 0, sown: false });
+  }
+  private watch(cell: number, s: SowSite): void {
+    this.sites.delete(cell);
     if (this.sites.size >= SITE_MAX) this.sites.delete(this.sites.keys().next().value!);
-    this.sites.set(cell, { by, comm, tick, centre: 0, ring: 0 });
+    this.sites.set(cell, s);
   }
 
   meet(sim: ISim, of: Map<number, number>): void {
@@ -127,19 +156,20 @@ export class Field {
 
   serialize(): unknown {
     return {
-      together: this.together.serialize(), ranges: this.ranges.serialize(), meets: this.meets.slice(), piles: this.piles.slice(),
+      together: this.together.serialize(), ranges: this.ranges.serialize(), meets: this.meets.slice(), piles: this.piles.slice(), pending: [...this.pending].map(p => [...p]),
       sites: [...this.sites].map(([cell, s]) => ({ cell, ...s })), occ: this.occ.slice(), visited: this.visited.slice(),
       n: [this.occLooks, this.nearHits, this.allHits, this.nearShare, this.nearArea], streak: [...this.streak].map(([b, n]) => [b, n]),
     };
   }
   static restore(size: number, o: unknown): Field {
     const d = o as {
-      together: unknown; ranges: unknown; meets: [number, number]; piles: Float64Array; sites: ({ cell: number } & SowSite)[];
+      together: unknown; ranges: unknown; meets: [number, number]; piles: Float64Array; pending?: [number, number][]; sites: ({ cell: number } & SowSite)[];
       occ: Float64Array; visited: Uint8Array; n: number[]; streak: [number, number][];
     }, f = new Field(size);
     f.together = Window2.restore(d.together); f.ranges = Window2.restore(d.ranges);
     f.meets = [d.meets[0], d.meets[1]]; f.piles.set(d.piles); f.occ.set(d.occ); f.visited.set(d.visited);
-    for (const { cell, ...s } of d.sites) f.sites.set(cell, s);
+    for (const { cell, ...s } of d.sites) f.sites.set(cell, { ...s, sown: s.sown ?? true });
+    f.pending = new Map(d.pending);
     [f.occLooks, f.nearHits, f.allHits, f.nearShare, f.nearArea] = d.n;
     f.streak = new Map(d.streak);
     return f;

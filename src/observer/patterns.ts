@@ -17,19 +17,21 @@ import type { Pedigree } from './pedigree.ts';
 import type { PatternView } from '../host/protocol.ts';
 import { dirKey, keyHi, keyLo, moments, pct, poissonBinomialZ, r2, shuffle, type Ring, type Window2 } from './util.ts';
 
-/** transfers: tick, kind, a, b, mat, qty, mat2, qty2, community a, community b · blows: tick, a, b, cell, community a, community b · reads: tick, reader, cell, concept read, concept meant */
+/** transfers: tick, kind, a, b, mat, qty, mat2, qty2, community a, community b · blows: tick, a, b, cell, community a, community b · reads: tick, reader, cell, concept read, concept meant
+ * · choices, one per gift: tick, giver, receiver, how many were in reach, had the receiver given to the giver before, share of those in reach who had, is the receiver a relative, share in reach who are */
 export const TR = { t: 0, k: 1, a: 2, b: 3, m: 4, q: 5, m2: 6, q2: 7, ca: 8, cb: 9 } as const;
 export const BL = { t: 0, a: 1, b: 2, c: 3, ca: 4, cb: 5 } as const;
 export const RD = { t: 0, a: 1, c: 2, read: 3, meant: 4 } as const;
-export const TR_W = 10, BL_W = 6, RD_W = 5;
+export const CH = { t: 0, a: 1, b: 2, n: 3, back: 4, backShare: 5, kin: 6, kinShare: 7 } as const;
+export const TR_W = 10, BL_W = 6, RD_W = 5, CH_W = 8;
 
 export interface PracticeRecord { parent: number; inventor: number; tick: number; generation: number; steps: PracticeStep[] }
 export interface Evidence {
   sim: ISim; rng: Rng;
   /** ticks of behaviour judged at once: a year, unless a year is too short to hold enough */ window: number; say: Describe; communities: Communities; pedigree: Pedigree; field: Field;
-  transfers: Ring; blows: Ring; reads: Ring;
-  /** (heeder, heeded) → times */ heeds: Window2;
-  /** signaller → listeners reached */ reach: Window2;
+  transfers: Ring; blows: Ring; reads: Ring; choices: Ring;
+  /** (heeder, heeded) → separate occasions */ heeds: Window2;
+  /** (someone lately heard, draw) → the same occasions had any signal lately heard been as likely to be followed */ lots: Window2; draws: number;
   practices: Map<number, PracticeRecord>;
   /** act counts per individual in the last two complete periods */ mix: [Map<number, Float32Array>, Map<number, Float32Array>];
   /** strain → distinct individuals infected in each half window */ infections: Window2;
@@ -44,53 +46,26 @@ const few = (what: string, have: number, need: number): Finding => ({ met: false
 const strength = (x: number): number => r2(Math.max(0, Math.min(1, x)));
 const z1 = (z: number): string => `z = ${z.toFixed(1)}`;
 
-interface Company { ids: number[]; w: number[]; total: number }
-function company(x: Evidence): Map<number, Company> {
-  const out = new Map<number, Company>();
-  const put = (a: number, b: number, w: number): void => {
-    let c = out.get(a);
-    if (!c) out.set(a, c = { ids: [], w: [], total: 0 });
-    c.ids.push(b); c.w.push(w); c.total += w;
-  };
-  for (const [k, w] of x.field.together.merged()) { put(keyHi(k), keyLo(k), w); put(keyLo(k), keyHi(k), w); }
-  return out;
-}
-/** Distinct giver→receiver pairs within the last year with the latest gift, and the first gift ever recorded the other way. */
-function gifts(x: Evidence): { a: number; b: number; last: number }[] {
-  const m = new Map<number, { a: number; b: number; last: number }>(), tr = x.transfers;
-  for (let i = tr.since(x.sim.tick - x.window); i < tr.size; i++) {
-    if (tr.at(i, TR.k) !== EV.GIVE) continue;
-    const a = tr.at(i, TR.a), b = tr.at(i, TR.b), t = tr.at(i, TR.t), k = dirKey(a, b), g = m.get(k);
-    if (g) g.last = t; else m.set(k, { a, b, last: t });
-  }
-  return [...m.values()];
-}
 /**
- * Do gifts go to individuals with some property more often than the giver's company would produce?
- * `from(a, b)` is the tick from which b has the property in a's eyes (Infinity = never).
+ * Do gifts go to individuals with some property more often than picking a receiver at random from those
+ * within reach at that very moment would produce? Who was near over a longer time will not do as the null:
+ * company comes and goes, and two who are together now both give and receive now.
  */
-function directed(x: Evidence, pairs: { a: number; b: number; last: number }[], from: (a: number, b: number) => number): { n: number; seen: number; expected: number; z: number } {
-  const comp = company(x), eligible = new Map<number, { w: number; since: number }[]>();
+function directed(x: Evidence, hit: number, share: number): { pairs: number; n: number; seen: number; expected: number; z: number } {
+  const c = x.choices, pairs = new Set<number>(), by = new Map<number, { d: number; n: number }>();
   let n = 0, seen = 0, mean = 0, variance = 0;
-  for (const g of pairs) {
-    const c = comp.get(g.a);
-    if (!c) continue;
-    let el = eligible.get(g.a);
-    if (!el) {
-      el = [];
-      for (let i = 0; i < c.ids.length; i++) { const since = from(g.a, c.ids[i]); if (since < Infinity) el.push({ w: c.w[i], since }); }
-      eligible.set(g.a, el);
-    }
-    const got = from(g.a, g.b) < g.last;
-    let hit = 0, total = c.total;
-    for (const o of el) if (o.since < g.last) hit += o.w;
-    // A receiver the sampling never caught together with the giver was evidently within reach once.
-    if (!c.ids.includes(g.b)) { total += 1; if (got) hit += 1; }
-    const p = hit / total;
-    n++; mean += p; variance += p * (1 - p);
-    if (got) seen++;
+  for (let i = c.since(x.sim.tick - x.window); i < c.size; i++) {
+    if (c.at(i, CH.n) < 2) continue;
+    const a = c.at(i, CH.a), h = c.at(i, hit), p = c.at(i, share);
+    n++; seen += h; mean += p; variance += p * (1 - p);
+    pairs.add(dirKey(a, c.at(i, CH.b)));
+    const g = by.get(a);
+    if (g) { g.d += h - p; g.n++; } else by.set(a, { d: h - p, n: 1 });
   }
-  return { n, seen, expected: mean, z: poissonBinomialZ(seen, mean, variance) };
+  // One devoted giver is not a habit of the population: scatter between givers counts as uncertainty too.
+  let scatter = 0;
+  for (const g of by.values()) scatter += (g.d - (g.n * (seen - mean)) / n) ** 2;
+  return { pairs: pairs.size, n, seen, expected: mean, z: poissonBinomialZ(seen, mean, Math.max(variance, scatter)) };
 }
 
 /** Agreement on preferred forms over shared concepts, or −1 when too few are shared. */
@@ -177,31 +152,29 @@ export const DETECTORS: Detector[] = [
   {
     key: 'reciprocity', title: 'Giving goes preferentially to those who gave before',
     test(x) {
-      const pairs = gifts(x), first = new Map<number, number>(), tr = x.transfers;
-      for (let i = 0; i < tr.size; i++) if (tr.at(i, TR.k) === EV.GIVE) { const k = dirKey(tr.at(i, TR.a), tr.at(i, TR.b)); if (!first.has(k)) first.set(k, tr.at(i, TR.t)); }
-      const d = directed(x, pairs, (a, b) => first.get(dirKey(b, a)) ?? Infinity);
-      if (d.n < 20) return few(`giver–receiver pairs in the last ${x.window} ticks`, d.n, 20);
+      const d = directed(x, CH.back, CH.backShare);
+      if (d.pairs < 20) return few(`giver–receiver pairs with others in reach in the last ${x.window} ticks`, d.pairs, 20);
       return {
         met: d.z > 3 && (d.seen - d.expected) / d.n >= 0.1, strength: strength((d.seen - d.expected) / d.n),
-        evidence: `${d.seen} of ${d.n} giver–receiver pairs had earlier been the other way round; ${r2(d.expected)} expected from who was near the giver (${z1(d.z)}).`,
+        evidence: `${d.seen} of ${d.n} gifts made with others also in reach went to someone who had given to the giver before; ${r2(d.expected)} expected if the receiver were picked at random from those in reach (${z1(d.z)}, ${d.pairs} giver–receiver pairs).`,
       };
     },
   },
   {
     key: 'kin', title: 'Giving goes preferentially to relatives',
     test(x) {
-      const d = directed(x, gifts(x), (a, b) => (x.pedigree.relatedness(a, b) >= 0.125 ? -Infinity : Infinity));
-      if (d.n < 20) return few(`giver–receiver pairs in the last ${x.window} ticks`, d.n, 20);
+      const d = directed(x, CH.kin, CH.kinShare);
+      if (d.pairs < 20) return few(`giver–receiver pairs with others in reach in the last ${x.window} ticks`, d.pairs, 20);
       return {
         met: d.z > 3 && (d.seen - d.expected) / d.n >= 0.1, strength: strength((d.seen - d.expected) / d.n),
-        evidence: `${d.seen} of ${d.n} giver–receiver pairs were related by ⅛ or more; ${r2(d.expected)} expected from who was near the giver (${z1(d.z)}).`,
+        evidence: `${d.seen} of ${d.n} gifts made with others also in reach went to a relative by ⅛ or more; ${r2(d.expected)} expected if the receiver were picked at random from those in reach (${z1(d.z)}, ${d.pairs} giver–receiver pairs).`,
       };
     },
   },
   {
     key: 'specialisation', title: 'Members of a community keep to different activities',
     test(x) {
-      let obs = 0, self = 0, other = 0, n = 0;
+      let obs = 0, self = 0, other = 0, n = 0, most = 0;
       const groups: { d: number[][] }[] = [];
       for (const c of x.communities.list.slice(0, 12)) {
         const p: number[][] = [], q: number[][] = [];
@@ -212,12 +185,13 @@ export const DETECTORS: Detector[] = [
           const a = productive(x.mix[0].get(id)), b = productive(x.mix[1].get(id));
           if (a && b && p.length < 40) { p.push(a); q.push(b); }
         }
+        most = Math.max(most, p.length);
         if (p.length < 5) continue;
         const d = p.map(a => q.map(b => variation(a, b)));
         groups.push({ d });
         for (let i = 0; i < d.length; i++) { obs += d[i][i]; self += d[i][i]; for (let j = 0; j < d.length; j++) if (j !== i) other += d[i][j] / (d.length - 1); n++; }
       }
-      if (n < 5) return few('adults with enough varied activity in two successive periods', n, 5);
+      if (n < 5) return few('adults of one community with enough varied activity in two successive periods', most, 5);
       const nulls = Array.from({ length: 200 }, () => {
         let s = 0;
         for (const g of groups) { const perm = shuffle(g.d.map((_, i) => i), () => x.rng.next()); for (let i = 0; i < perm.length; i++) s += g.d[i][perm[i]]; }
@@ -235,22 +209,16 @@ export const DETECTORS: Detector[] = [
     test(x) {
       const heeded = new Map<number, number>();
       let n = 0;
-      for (const k of x.heeds.merged().keys()) { heeded.set(keyLo(k), (heeded.get(keyLo(k)) ?? 0) + 1); n++; }
-      if (n < 50) return few('listener–signaller pairs in which a signal was acted on', n, 50);
-      const reach = x.reach.merged(), ids: number[] = [], cum: number[] = [];
-      let total = 0;
-      for (const id of new Set([...reach.keys(), ...heeded.keys()])) { total += Math.max(1, reach.get(id) ?? 0); ids.push(id); cum.push(total); }
-      const top = (v: number[]): number => { const s = v.sort((a, b) => b - a); return ((s[0] ?? 0) + (s[1] ?? 0) + (s[2] ?? 0)) / n; };
-      const share = top([...heeded.values()]);
-      const nulls = Array.from({ length: 60 }, () => {
-        const c = new Float64Array(ids.length);
-        for (let i = 0; i < n; i++) { const r = x.rng.next() * total; let lo = 0, hi = cum.length - 1; while (lo < hi) { const m = (lo + hi) >> 1; if (cum[m] <= r) lo = m + 1; else hi = m; } c[lo]++; }
-        return top([...c]);
-      });
-      const { mean, sd } = moments(nulls), z = (share - mean) / Math.max(sd, 0.005);
+      for (const [k, v] of x.heeds.merged()) { heeded.set(keyLo(k), (heeded.get(keyLo(k)) ?? 0) + v); n += v; }
+      if (n < 50) return few('occasions on which someone acted on a signal or mark', n, 50);
+      const nulls = Array.from({ length: x.draws }, () => new Map<number, number>()), ids = new Set(heeded.keys());
+      for (const [k, v] of x.lots.merged()) { nulls[keyLo(k)].set(keyHi(k), v); ids.add(keyHi(k)); }
+      const top = (m: Map<number, number>): number => { const v = [...m.values()].sort((a, b) => b - a); return ((v[0] ?? 0) + (v[1] ?? 0) + (v[2] ?? 0)) / n; };
+      const share = top(heeded);
+      const { mean, sd } = moments(nulls.map(top)), z = (share - mean) / Math.max(sd, 0.005);
       return {
-        met: z > 3 && share >= 0.3 && share >= 1.5 * mean && ids.length >= 10, strength: strength(share),
-        evidence: `Three individuals account for ${pct(share)} of ${n} listener–signaller pairs among ${ids.length} signallers; ${pct(mean)} expected from how many heard each (${z1(z)}).`,
+        met: z > 3 && share >= 0.3 && share >= 1.5 * mean && ids.size >= 10, strength: strength(share),
+        evidence: `Three individuals account for ${pct(share)} of the ${n} occasions on which someone acted on a signal or mark, among ${ids.size} who were heard or read; ${pct(mean)} expected if any signal lately heard were as likely to be followed (${z1(z)}).`,
       };
     },
   },
@@ -258,11 +226,13 @@ export const DETECTORS: Detector[] = [
     key: 'possession', title: 'Matter laid down by others is taken less often than one\u2019s own',
     test(x) {
       const [on, ot, xn, xt] = x.field.piles;
-      if (on < 40 || xn < 40) return few('looks at useful piles (own and others\u2019, the smaller)', Math.round(Math.min(on, xn)), 40);
+      if (on < 40 || xn < 40) return few('decisions made standing on useful piles (own and others\u2019, the smaller)', Math.round(Math.min(on, xn)), 40);
       const po = ot / on, px = xt / xn, p = (ot + xt) / (on + xn), se = Math.sqrt(p * (1 - p) * (1 / on + 1 / xn)), z = se > 0 ? (po - px) / se : 0;
+      // Below this a z score means nothing: two or three chance takings would look like a rule.
+      if (p * Math.min(on, xn) < 5) return few('takings to be expected at own and at others\u2019 piles alike', Math.floor(p * Math.min(on, xn)), 5);
       return {
         met: z > 3 && px <= 0.6 * po, strength: strength(po > 0 ? 1 - px / po : 0),
-        evidence: `Standing on useful matter, individuals were taking it in ${(po * 100).toFixed(1)}% of ${Math.round(on)} looks when it was their own and ${(px * 100).toFixed(1)}% of ${Math.round(xn)} when another had left it (${z1(z)}).`,
+        evidence: `Deciding while standing on useful matter, individuals took from it in ${(po * 100).toFixed(1)}% of ${Math.round(on)} cases when they had laid the last of it down themselves and ${(px * 100).toFixed(1)}% of ${Math.round(xn)} when another had (${z1(z)}).`,
       };
     },
   },
@@ -407,15 +377,21 @@ export const DETECTORS: Detector[] = [
   {
     key: 'cultivation', title: 'Ground that was sown is returned to for gathering',
     test(x) {
-      let centre = 0, ring = 0, used = 0;
-      for (const s of x.field.sites.values()) { centre += s.centre; ring += s.ring; if (s.centre) used++; }
-      const n = centre + ring;
-      if (n < 40) return few(`later looks at sowers\u2019 groups gathering on or beside ${x.field.sites.size} sown cells`, n, 40);
-      // Nine cells, one of them sown: with no attachment to it, a ninth of the gathering falls there.
-      const z = poissonBinomialZ(centre, n / 9, (n * 8) / 81), f = centre / (ring / 8 || 1);
+      let centre = 0, n = 0, used = 0, sown = 0, laidCentre = 0, laidN = 0;
+      for (const s of x.field.sites.values()) {
+        if (s.sown) { sown++; centre += s.centre; n += s.centre + s.ring; if (s.centre) used++; }
+        else { laidCentre += s.centre; laidN += s.centre + s.ring; }
+      }
+      if (n < 40) return few(`later looks at sowers\u2019 groups gathering on or beside ${sown} sown cells`, n, 40);
+      // Nine cells, one of them sown: with no attachment to it, a ninth of the gathering falls there. But people lay matter down
+      // where they gather anyway, so if places where it did not sprout draw them back too, that much is no effect of sowing.
+      const p = Math.max(1 / 9, (laidCentre + 20 / 9) / (laidN + 20)), f = centre / n / p;
+      let scatter = 0;
+      for (const s of x.field.sites.values()) if (s.sown) scatter += (s.centre - (centre / n) * (s.centre + s.ring)) ** 2;
+      const z = poissonBinomialZ(centre, n * p, Math.max(scatter, n * p * (1 - p)) + (n * n * p * (1 - p)) / (laidN + 20));
       return {
-        met: z > 3 && f >= 2 && used >= 5, strength: strength(1 - 1 / Math.max(1, f)),
-        evidence: `${centre} of ${n} later looks at the sower\u2019s group gathering in those neighbourhoods fell on the sown cell itself, ${r2(n / 9)} expected (${z1(z)}); ${used} of ${x.field.sites.size} sown cells were gathered from again.`,
+        met: z > 3 && f >= 1.8 && used >= 5, strength: strength(1 - 1 / Math.max(1, f)),
+        evidence: `${centre} of ${n} later looks at the sower\u2019s group gathering in those neighbourhoods fell on the sown cell itself, ${r2(n * p)} expected from places where plant matter was laid down without sprouting (${z1(z)}); ${used} of ${sown} sown cells were gathered from again.`,
       };
     },
   },

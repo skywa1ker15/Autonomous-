@@ -4,7 +4,7 @@ import {
   type Camera, type WebGLRenderer,
 } from 'three';
 import type { FrameMsg } from '../host/protocol.ts';
-import { COMMON, type Shared } from './glsl.ts';
+import { COMMON, UNTONE, type Shared } from './glsl.ts';
 import { INK, LENS, communityStyle, linearColor, rampBytes, type Lens } from './palette.ts';
 import type { Relief } from './relief.ts';
 
@@ -253,6 +253,7 @@ void main() {
 `;
 const BODY_FRAG = /* glsl */ `
 ${COMMON}
+${UNTONE}
 uniform vec3 uEmber, uViolet, uPale;
 in vec3 vN, vP, vCol; in float vH, vEnergy, vSick, vHealth, vCarry, vHabit; flat in float vSun;
 void main() {
@@ -268,6 +269,7 @@ void main() {
   vec3 r = reflect(-V, n);
   col += studio(r) * (0.10 + 0.9 * pow(1.0 - face, 4.0)) * 1.1;
   col += uSunCol * vSun * 0.10 * pow(max(0.0, dot(r, uSunDir)), 24.0);
+  col = mix(col, untone(vCol * (0.42 + 0.62 * face)), uBodyLens); // under a lens the colour is a reading, whatever the hour
   float tone = 1.0 - uBodyLens;
   col = mix(col, col * vec3(0.55, 0.53, 0.55), (1.0 - vHealth) * 0.6 * tone);
   // Infection climbs from the foot; carrying shows as a pale girdle; a running practice as a violet crown.
@@ -281,8 +283,9 @@ void main() {
 
 const POINT_VERT = /* glsl */ `
 ${COMMON}
+${UNTONE}
 ${ATTR}
-out vec3 vCol; out float vA, vR, vHalo;
+out vec3 vCol, vGlow; out float vA, vR, vHalo;
 uniform vec3 uEmber;
 void main() {
   float life = mix(aLife.x, aLife.y, uMix);
@@ -299,7 +302,8 @@ void main() {
   c = mix(c, c / max(0.05, max(c.r, max(c.g, c.b))), 0.55 * (1.0 - uBodyLens));
   c = mix(c, uEmber, 0.55 * mod(floor(aState.w * 255.0 + 0.5), 2.0) * (1.0 - uBodyLens));
   float e = aCol.a;
-  vCol = c * mix(0.35 + 0.95 * e, 0.95, uBodyLens) * mix(0.92, 1.5, night);
+  vCol = mix(c * (0.35 + 0.95 * e) * mix(0.92, 1.5, night), untone(c), uBodyLens);
+  vGlow = mix(vCol, c, uBodyLens);
   vA = life * far; vR = 1.0 / halo;
   vHalo = life * (far * mix(0.12, 0.42, night) + (1.0 - far) * 0.16 * night * e) * (1.0 - 0.5 * uBodyLens);
   if (life < 0.01 || (vA < 0.01 && vHalo < 0.01)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; return; }
@@ -311,7 +315,7 @@ void main() {
 `;
 const POINT_FRAG = /* glsl */ `
 precision highp float;
-in vec3 vCol; in float vA, vR, vHalo;
+in vec3 vCol, vGlow; in float vA, vR, vHalo;
 void main() {
   float r = length(gl_PointCoord - 0.5) * 2.0, w = fwidth(r);
   float core = 1.0 - smoothstep(vR - w * 0.5, vR + w * 0.7, r);
@@ -319,7 +323,7 @@ void main() {
   float rim = 1.0 - smoothstep(vR + w, vR + w * 2.6, r);
   float a = core * vA, shade = (rim - core) * 0.35 * vA;
   // premultiplied: the core covers, a thin dark rim separates it from bright ground, the halo adds
-  gl_FragColor = vec4(vCol * (a + h * (1.0 - a)), max(a, shade));
+  gl_FragColor = vec4(vCol * a + vGlow * h * (1.0 - a), max(a, shade));
 }
 `;
 
