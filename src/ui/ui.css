@@ -151,7 +151,7 @@ input[type=range]::-moz-range-thumb { width: 12px; height: 12px; border: 0; bord
 .m-name { color: var(--silver); overflow-wrap: anywhere; line-height: 1.25; }
 .meter .num, .diverge .num { text-align: right; color: var(--dim); font-size: 12px; white-space: nowrap; }
 .m-track { display: block; height: 3px; background: rgba(255, 255, 255, .075); position: relative; overflow: hidden; border-radius: 1px; }
-.m-track i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--ink, var(--silver)); transition: width .25s linear; }
+.m-track i { position: absolute; left: 0; top: 0; bottom: 0; background: var(--ink, var(--silver)); }
 .d-track { height: 13px; position: relative; } .d-track::before { content: ''; position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: var(--faint); }
 .d-track i { position: absolute; top: 4px; height: 5px; background: var(--blue); border-radius: 0 2px 2px 0; } .d-track i[data-neg] { background: var(--violet); border-radius: 2px 0 0 2px; }
 #ui .meters:has(.num:nth-last-child(1)) { align-content: start; }

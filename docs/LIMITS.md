@@ -13,7 +13,7 @@ These are computational or modelling limits. They are not opinions about what in
 | Acquaintances / material beliefs / recipes / practices / word associations | 48 / 48 / 40 / 10 / 96 | memory | least-used are lost |
 | Listeners per signal | 10 | time | nearest hear it |
 | Decision model | linear value heads over 42 features with a small innate hidden layer | time | behaviours needing deep planning are out of reach except as learned practices |
-| Threads | one per world | determinism | larger worlds run slower, never differently |
+| Threads | one per world | determinism | larger worlds run slower, never differently. Measured on one shared server core, with observer: about 540 ticks/s at 100 individuals, 100 at 500, 47 at 1,000, 20 at 2,000, 8 at 4,000 |
 
 Modelling simplifications that shape what is possible:
 
